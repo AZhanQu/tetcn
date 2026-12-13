@@ -1,6 +1,8 @@
 #!/bin/bash
 # One-shot status of the final experiments (processes, jobs, tuned settings, every learning-rate point, run times).
-cd /home/users/azq/tetcn
+source "$(dirname "$(readlink -f "$0")")/env.sh"
+cd "$TETCN_HOME"
+export USER=${USER:-$(id -un)}
 date -u
 for f in final_cc25 final_tls_year22 final_quic22 final_keeper final_lr_live; do p=$(cat logs/drivers/$f.pid 2>/dev/null); [ -n "$p" ] && echo "$f pid=$p alive=$(ps -p $p -o pid= 2>/dev/null | wc -l)"; done
 echo "page age $(( $(date +%s) - $(stat -c %Y results/final_lr_live.artifact.html) )) s"
@@ -8,9 +10,7 @@ squeue -u $USER -h -o "%j %T %C" | awk '{a[$1" "$2]++; c[$1" "$2]+=$3} END{for(k
 squeue -u $USER -h -t PD -o "%j %r" | sort | uniq -c
 grep ALERT logs/final_keeper.log | tail -3; tail -1 logs/final_keeper.log
 for d in cc25 tls_year22 quic22; do [ -f logs/drivers/final_$d.out ] && grep "done after" logs/drivers/final_$d.out | cut -c29-200; done
-sacct -j 1977680,1977681 -X -n -o JobID,State,Elapsed
-grep -E "RESULT|SMOKE|Traceback|Error" logs/smoke_final_1977680.out logs/smoke_final_1977681.out | cut -c1-230
-.venv/bin/python - <<'EOF'
+$PY - <<'EOF'
 import tetcn as T, collections
 for ds in T.FINAL_DATASETS:
     path=T.RUNS_ROOT/"studies"/f"final_{ds}"/"trials.jsonl"

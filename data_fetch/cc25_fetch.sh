@@ -1,6 +1,6 @@
 #!/bin/bash
 # Download CC25 archives and verify md5 against the Zenodo manifest.
-cd /scratch/users/azq/tetcn_data/cc25
+cd "${TETCN_DATA:-/scratch/users/azq/tetcn_data}/cc25"
 for d in ipflow periodic; do
   while read key size checksum url; do
     out=$d/$key

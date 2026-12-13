@@ -1,0 +1,6 @@
+# Settings of slurm/final_keeper.sh for one cluster: copy to logs/drivers/final_keeper.conf (read every round) and edit.
+# Any default at the top of the keeper's loop can be set here (CPU_LIMIT, GPU_MAX, CPU_JOBS_MAX, CORES_PER_CPU_JOB,
+# GPU_JOB_CORES, CPU_PARTITION, GPU_PARTITION, CPU_JOB_ARGS). The keeper's two yield rules only act on a cluster whose
+# squeue reports the pending reason QOSMaxCpuPerUserLimit.
+# FarmShare: nodes CPU jobs must avoid (rye-02's network-filesystem client hung every worker there, Nov 25).
+BAD_NODES=barley-03,barley-04,rye-02

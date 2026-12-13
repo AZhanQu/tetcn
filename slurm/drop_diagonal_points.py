@@ -2,7 +2,8 @@
 does not need out of the queue (moved to <runs>/queue_diagonal_20261130, not deleted). Fits already running are left.
 Only hybrids not decided under an older rule. Usage: drop_diagonal_points.py [--apply]"""
 import sys, json, os, time, collections
-sys.path.insert(0, "/home/users/azq/tetcn")
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import tetcn as T
 R = T.RUNS_ROOT; apply = "--apply" in sys.argv; now = time.time()
 HYB = [m for m in T.FINAL_MODELS if m not in T.FINAL_BASE]

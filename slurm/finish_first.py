@@ -9,11 +9,8 @@ as possible"): within each context, GPU workers take the 1M-and-larger fits firs
 fits first; each device reaches the other's fits only when its own are gone. Measured Nov 22: a GPU is the only
 device that can run the 1M GDN hybrids inside a 48-hour job, and those are 80% of the GPU work left, while the CPU
 jobs can finish every 10K/100K fit on their own in about a week. Inside a tier the order is still finish-first.
-priority = tier (0 or 250) + min(249, 35 * log10(1 + minutes)), plus 500 at context 30; the queue classes of the
-former dedicated GPU workers (gpusec, gpusmall) keep the earlier formula.
-CONTEXT 15 ONLY (user, Nov 24, 5:10 PM PST): context 30 is on hold and its queue entries are moved aside; GPUs run 1M
-context 15, CPUs 10K and 100K context 15 (GPU_ORDER, PAUSED_CONTEXTS). This is the order in force; the paragraphs
-around it are the history.
+priority = tier (0 or 250) + min(249, 35 * log10(1 + minutes)), plus 500 at context 30.
+Order in force: see priority_of and the constants below; the paragraphs here are history.
 SMALL TO LARGE (user, Nov 22, 7:50 PM PST, with the re-grid onto 0.01x3^n: "Follow a similar philosophy as before, where
 we prioritize tuning settings one at a time, small to large"). This replaces the device tiers above: on every device the
 order is 10K, then 100K, then 1M (a larger model's start comes from the smaller one's tuned rate); inside a budget,
@@ -224,16 +221,6 @@ def lower_estimate(identifier, setting):
     return True
 
 
-def _claimed(identifier, now):
-    """A fit some worker is running (fresh claim). Nov 28 (~5:40 PM PST): only unclaimed GPU network fits hold back a context's
-    with-XGBoost arms, so once every context-15 search fit is running, idle GPUs take context 15's arms (940) before the
-    context-30 1M fits (950+): context 30 stays behind all of context 15 (user, Nov 28)."""
-    try:
-        return now - (T.RUNS_ROOT / "claims" / identifier).stat().st_mtime < T.STALE_CLAIM_SECONDS
-    except FileNotFoundError:
-        return False
-
-
 def setting_of(identifier):
     if identifier not in _SPECS:
         try:
@@ -288,7 +275,7 @@ def sweep():
                     continue
                 identifier = parts[2].rsplit(".", 1)[0]
                 setting = setting_of(identifier) if not parts[1].startswith("cpu") else None
-                resumed = (setting is not None and held_dir.name != XGBOOST_HOLD  # Network and with-XGBoost (re-held below).
+                resumed = (setting is not None  # Network and with-XGBoost (re-held below).
                            and (setting[2] in GPU_RESUMED.get(setting[3], ()) or resumed_10m(setting)) and identifier not in live_ids
                            and not (T.trial_dir(identifier) / "result.json").exists())
                 if not (parts[1].startswith("cpu") or resumed):

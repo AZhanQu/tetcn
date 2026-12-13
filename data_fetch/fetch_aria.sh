@@ -1,7 +1,7 @@
 #!/bin/bash
 # Resumable multi-connection download of every file listed in each DIR/manifest.txt
 # (key size md5:checksum url), followed by an md5 check. Usage: fetch_aria.sh DIR...
-B=/scratch/users/azq/tetcn_data
+B=${TETCN_DATA:-/scratch/users/azq/tetcn_data}
 for d in "$@"; do
   while read -r key size checksum url; do
     f=$B/$d/$key
