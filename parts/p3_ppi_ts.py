@@ -225,6 +225,14 @@ def ts24_sparse_store():
     return store
 
 
+def _ts24_dense(hours, values, default, ratio):
+    """One IP's 6718-hour series: defaults, then the recorded hours, then log1p on the count columns."""
+    dense = np.tile(default, (TS24_HOURS, 1))
+    dense[np.asarray(hours, dtype=np.int64)] = values
+    dense[:, ~ratio] = np.log1p(np.maximum(dense[:, ~ratio], 0))
+    return dense
+
+
 def prepare_ts24(context):
     """Windows of `context` hours per IP (only windows with at least one active hour), streamed to disk."""
     store = ts24_sparse_store()
@@ -276,9 +284,7 @@ def prepare_ts24(context):
     X = np.lib.format.open_memmap(directory / "X.tmp.npy", mode="w+", dtype=np.float32, shape=(total, L, len(columns)))
     rows, offset = [], 0
     for start, stop, ip, subnet, name, offsets in plan:  # Pass 2: dense series, windows written in order.
-        dense = np.tile(default, (TS24_HOURS, 1))
-        dense[np.asarray(hour_all[start:stop], dtype=np.int64)] = values_all[start:stop]
-        dense[:, ~ratio] = np.log1p(np.maximum(dense[:, ~ratio], 0))
+        dense = _ts24_dense(hour_all[start:stop], values_all[start:stop], default, ratio)
         X[offset:offset + len(offsets)] = dense[offsets[:, None] + np.arange(L)]
         offset += len(offsets)
         rows.append((np.full(len(offsets), ip), np.full(len(offsets), subnet), [name] * len(offsets), offsets))
@@ -335,9 +341,7 @@ def build_ts24_anchor_store():
         position = slot.get(int(ip_array[a]))
         if position is None:
             continue
-        dense = np.tile(default, (TS24_HOURS, 1))
-        dense[np.asarray(hour_all[a:b], dtype=np.int64)] = values_all[a:b]
-        dense[:, ~ratio] = np.log1p(np.maximum(dense[:, ~ratio], 0))
+        dense = _ts24_dense(hour_all[a:b], values_all[a:b], default, ratio)
         series[position * TS24_HOURS:(position + 1) * TS24_HOURS] = dense.astype(np.float16)
         written += 1
     series.flush()

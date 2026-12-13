@@ -5,7 +5,7 @@
 # Every dataset is prepared into a *pool*: X[N, T, F] float32 model features before
 # standardisation (log1p counts etc.), y[N], per-window metadata, and info.json.
 # Splits are index arrays into the pool plus a scaler fitted on that split's training
-# windows; see `build_splits`.
+# windows; see `build_split`.
 
 POOL_META_COLUMNS = ["recording_id", "capture_id", "dependency_id", "label_id", "publisher_partition",
                      "window_start_ns", "window_end_ns", "window_last_flow_end_ns"]
@@ -64,6 +64,7 @@ CC25_CONFIG = {
     "preprocessing_version": "cc25-full-flow-v1",
     "window_flows": 30, "stride_flows": 30,
     "validation_fraction": 0.20, "gap_seconds": 600, "biflow_tolerance_seconds": 1.0,
+    # max_bytes_per_member is read nowhere; it stays because this dict is part of the flow cache identity.
     "benign": {"protocols": [6], "pair_sample_per_mille": 20, "hash_key": "cc25fullbenign01",
                "max_windows_per_dependency": 20, "read_chunk_bytes": 268435456, "max_bytes_per_member": None},
     "periodic": {"aggregation_seconds": 1800, "max_benign_rows_per_split": 100000, "sample_seed": 42},
@@ -178,7 +179,6 @@ def sample_benign_flows(archive_path, benign_config):
     protocols = sorted(int(value) for value in benign_config["protocols"])
     hash_key = str(benign_config["hash_key"])
     chunk_bytes = int(benign_config["read_chunk_bytes"])
-    limit = benign_config.get("max_bytes_per_member")
     if not 0 < keep <= 1000 or chunk_bytes < 1024 * 1024 or len(hash_key) != 16:
         raise ValueError("Invalid benign sampling configuration.")
     kept, audit = [], []
@@ -201,7 +201,7 @@ def sample_benign_flows(archive_path, benign_config):
                 "protocol_records": 0, "sampled_records": 0,
             }
             first_text, last_text, remainder, consumed = None, None, b"", 0
-            budget = member.size if limit is None else min(member.size, int(limit))
+            budget = member.size
             while True:
                 block = source.read(chunk_bytes) if consumed < budget else b""
                 consumed += len(block)
@@ -210,8 +210,6 @@ def sample_benign_flows(archive_path, benign_config):
                     cut = data.rfind(b"\n") + 1
                     data, remainder = data[:cut], data[cut:]
                 else:
-                    if limit is not None and consumed >= budget and block:
-                        data = data[:data.rfind(b"\n") + 1]  # Development limit: drop the partial line.
                     remainder = b""
                 if data.strip():
                     frame = pd.read_csv(
@@ -242,7 +240,7 @@ def sample_benign_flows(archive_path, benign_config):
                     break
             stats["first_ns"] = int(iso_to_ns([first_text])[0])
             stats["last_ns"] = int(iso_to_ns([last_text])[0])
-            stats["complete_member_read"] = limit is None or member.size <= int(limit)
+            stats["complete_member_read"] = True
             audit.append(stats)
     if sorted(row["publisher_split"] for row in audit) != ["test", "train"]:
         raise ValueError("The benign archive needs one train and one test flow file.")
@@ -465,14 +463,20 @@ def cc25_flow_tables():
     return flows, audits, identity
 
 
-def prepare_cc25(context):
+def _cc25_windows(context, with_series=False):
+    """Audits, cache identity, partition manifest and the windows of `context` flows (pool and anchor store alike)."""
     flows, audits, identity = cc25_flow_tables()
     manifest = build_partition_manifest(audits["recordings"], validation_fraction=CC25_CONFIG["validation_fraction"],
                                         gap_seconds=CC25_CONFIG["gap_seconds"])
-    X, metadata, window_audit = build_flow_windows(
+    windows = build_flow_windows(
         flows, manifest, window_flows=int(context), stride_flows=int(context),
         benign_cap=CC25_CONFIG["benign"]["max_windows_per_dependency"], hash_key=CC25_CONFIG["benign"]["hash_key"],
-    )
+        with_series=with_series)
+    return audits, identity, manifest, windows
+
+
+def prepare_cc25(context):
+    audits, identity, manifest, (X, metadata, window_audit) = _cc25_windows(context)
     directory = pool_dir("cc25", context)
     directory.mkdir(parents=True, exist_ok=True)
     for name, table in {**audits, "partition_manifest": manifest, "window_audit": window_audit}.items():
@@ -491,13 +495,7 @@ def build_cc25_anchor_store():
     store = anchor_store_dir(pool)
     if (store / "info.json").exists():
         return store
-    flows, audits, identity = cc25_flow_tables()
-    manifest = build_partition_manifest(audits["recordings"], validation_fraction=CC25_CONFIG["validation_fraction"],
-                                        gap_seconds=CC25_CONFIG["gap_seconds"])
-    X, _, _, series, end, start = build_flow_windows(
-        flows, manifest, window_flows=BASE_SHAPE_CONTEXT, stride_flows=BASE_SHAPE_CONTEXT,
-        benign_cap=CC25_CONFIG["benign"]["max_windows_per_dependency"], hash_key=CC25_CONFIG["benign"]["hash_key"],
-        with_series=True)
+    X, _, _, series, end, start = _cc25_windows(BASE_SHAPE_CONTEXT, with_series=True)[3]
     rebuilt = series[end[:, None] + np.arange(-BASE_SHAPE_CONTEXT + 1, 1)[None, :]]
     if X.shape != pool.X.shape or not np.array_equal(X, np.asarray(pool.X)) or not np.array_equal(rebuilt, X):
         raise ValueError("Anchor store does not reproduce the context-30 pool windows.")

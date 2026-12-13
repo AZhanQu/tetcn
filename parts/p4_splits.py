@@ -19,7 +19,6 @@ RANDOM_SPLITS = {
     "block_min_hours": 1.0, "block_window_multiple": 4.0, "gap_seconds": 600, "max_attempts": 50,
 }
 STACKING = {"base_fraction": 0.70, "meta_start_fraction": 0.85, "gap_seconds": 600}
-CODE = {"train": 0, "val": 1, "test": 2, "meta": 2}
 
 
 def scaler_state_from(X, indices, steps, fit_partition):
@@ -163,10 +162,16 @@ def temporal_stacking(metadata, train_index, labels_all, n_classes):
 
 
 def _seen_flags(dependency, outer):
-    seen = set(dependency[outer["train"]].tolist())
-    val_seen = np.isin(dependency[outer["val"]], list(seen))
-    seen |= set(dependency[outer["val"]].tolist())
-    return val_seen, np.isin(dependency[outer["test"]], list(seen))
+    train, val, test = (dependency[outer[name]] for name in SPLIT_NAMES)
+    return np.isin(val, np.unique(train)), np.isin(test, np.unique(np.concatenate([train, val])))
+
+
+def _write_scalers(directory, X, outer_train, stack_train, steps, tag):
+    scaler = scaler_state_from(X, outer_train, steps, f"{tag}_train")
+    stack_scaler = (scaler_state_from(X, stack_train, steps, f"{tag}_stack_train")
+                    if len(stack_train) else {**scaler, "fit_partition": "unavailable (outer train scaler copied)"})
+    write_json(directory / f"stack_scaler_s{steps}.json", stack_scaler)
+    write_json(directory / f"scaler_s{steps}.json", scaler)  # Written last: build_split and SplitData test this file.
 
 
 def build_split(pool, design, index, steps):
@@ -174,13 +179,12 @@ def build_split(pool, design, index, steps):
     directory = pool.split_dir(design, index)
     if (directory / "info.json").exists():
         if not (directory / f"scaler_s{steps}.json").exists():
-            outer_train, stack_train = np.load(directory / "outer_train.npy"), np.load(directory / "stack_train.npy")
-            write_json(directory / f"scaler_s{steps}.json", scaler_state_from(pool.X, outer_train, steps, f"{design}_{index}_train"))
-            write_json(directory / f"stack_scaler_s{steps}.json",
-                       scaler_state_from(pool.X, stack_train, steps, f"{design}_{index}_stack_train"))
+            _write_scalers(directory, pool.X, np.load(directory / "outer_train.npy"), np.load(directory / "stack_train.npy"),
+                           steps, f"{design}_{index}")
         return directory
     metadata, y = pool.metadata, np.asarray(pool.y)
     n_classes = len(pool.class_names)
+    stack_problem = None
     if design == "temporal":
         if index != 0:
             raise ValueError("The temporal design has one split.")
@@ -205,14 +209,12 @@ def build_split(pool, design, index, steps):
         everything = np.arange(len(metadata))
         codes, outer_attempts = draw_assignment(design, metadata, everything, RANDOM_SPLITS["shares"], split_seed, y, n_classes,
                                                 blocks, lengths, RANDOM_SPLITS["gap_seconds"], RANDOM_SPLITS["max_attempts"])
-        outer = {name: np.flatnonzero(codes == CODE[name]) for name in SPLIT_NAMES}
+        outer = {name: np.flatnonzero(codes == code) for code, name in enumerate(SPLIT_NAMES)}
         inner_codes, inner_attempts = draw_assignment(design, metadata, outer["train"], RANDOM_SPLITS["stack_shares"],
                                                       split_seed + 1_000_003, y, n_classes, blocks, lengths,
                                                       RANDOM_SPLITS["gap_seconds"], RANDOM_SPLITS["max_attempts"])
         attempts, dropped = {"outer": outer_attempts, "inner": inner_attempts}, int((codes < 0).sum())
-    stack_problem = locals().get("stack_problem")
     inner = {name: np.flatnonzero(inner_codes == code) for code, name in enumerate(INNER_NAMES)}
-    inner = {name: values[np.isin(values, outer["train"])] for name, values in inner.items()}
     directory.mkdir(parents=True, exist_ok=True)
     for name, values in outer.items():
         save_npy(directory / f"outer_{name}.npy", values)
@@ -222,11 +224,7 @@ def build_split(pool, design, index, steps):
     val_seen, test_seen = _seen_flags(dependency, outer)
     save_npy(directory / "seen_val.npy", val_seen)
     save_npy(directory / "seen_test.npy", test_seen)
-    scaler = scaler_state_from(pool.X, outer["train"], steps, f"{design}_{index}_train")
-    stack_scaler = (scaler_state_from(pool.X, inner["train"], steps, f"{design}_{index}_stack_train")
-                    if len(inner["train"]) else {**scaler, "fit_partition": "unavailable (outer train scaler copied)"})
-    write_json(directory / f"scaler_s{steps}.json", scaler)
-    write_json(directory / f"stack_scaler_s{steps}.json", stack_scaler)
+    _write_scalers(directory, pool.X, outer["train"], inner["train"], steps, f"{design}_{index}")
     audit = []
     for scope, parts in [("outer", outer), ("stack", inner)]:
         for name, values in parts.items():
@@ -360,7 +358,5 @@ class SplitData:
                     rows = end[anchors] - back
                     keep = rows >= start[anchors]
                     owner[rows[keep]] = code
-            temporary = path.with_name(f"row_owner.{os.getpid()}.npy")
-            np.save(temporary, owner)
-            os.replace(temporary, path)
+            save_npy(path, owner)
         return np.load(path, mmap_mode="r")

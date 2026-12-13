@@ -132,11 +132,8 @@ def array_digest(*arrays):
 
 
 def file_md5(path):
-    digest = hashlib.md5()
     with Path(path).open("rb") as source:
-        for chunk in iter(lambda: source.read(16 * 1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(source, "md5").hexdigest()
 
 
 def verified_archive(path):
@@ -154,11 +151,11 @@ def verified_archive(path):
     identity = {"checksum": checksum, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
     marker = path.with_name(path.name + ".verified.json")
     if marker.exists() and read_json(marker) == identity:
-        return {"path": path, "checksum": checksum, "verified": True}
+        return {"path": path, "checksum": checksum}
     if stat.st_size != size or "md5:" + file_md5(path) != checksum:
         raise IOError(f"Archive does not match its Zenodo checksum: {path}")
     write_json(marker, identity)
-    return {"path": path, "checksum": checksum, "verified": True}
+    return {"path": path, "checksum": checksum}
 
 
 def environment_record():

@@ -36,9 +36,13 @@ Layers (cheapest first; --layers picks, --skip-N drops):
             under the same torch seed has identical state_dict keys, shapes and tensors, the recorded parameter
             count, identical outputs on a fixed batch (eval mode, train mode with dropout, gradients, pooled
             and per-step outputs) and identical learning-rate groups. Also the numeric helpers on synthetic
-            data: sampling weights, samplers, subsamples, metrics, step weights, the gated delta rule.
+            data: sampling weights, samplers, subsamples, metrics, step weights, the gated delta rule. And the
+            pool, anchor-store and split builders of CC25 and TimeSeries24, run by both modules on made-up
+            archives in the temporary directory: every file they write is compared.
  4 Training Needs the CC25 derived data (skipped with a message otherwise). First the data pipeline (SplitData,
-            sources, feeders) is compared in-process. Then one short deterministic fit per model family, plus
+            sources, feeders) is compared in-process, and four splits are rebuilt by both modules on private
+            copies of the real context-30 pool (identical files; identical to the stored splits when those
+            are there). Then one short deterministic fit per model family, plus
             logistic and stack-combiner trials, a resumed trial, a failing trial and one pass of the worker
             loop, run through enqueue + run_trial by reference and candidate in two processes, each in its own
             temporary TETCN_RUNS: identical history, metrics, predictions, checkpoint tensors, logs, registry
@@ -58,8 +62,9 @@ Layers (cheapest first; --layers picks, --skip-N drops):
             are exercised; lr_wide (34,000 fits) runs only with --sim-full; the live studies' real state
             (their trials.jsonl, decisions made under older rules) is not replayed.
 
-What a pass does NOT prove: GPU numerics (CPU only here), TLS/QUIC/TimeSeries24 data paths and the prepare
-step (dataset builders are not run), the periodic baseline (200 s), and code paths no test input reaches.
+What a pass does NOT prove: GPU numerics (CPU only here), TLS/QUIC/TimeSeries24 data paths in a fit, the
+prepare step on the real archives (the CC25 and TimeSeries24 builders run on made-up data only, the TLS/QUIC
+builder not at all beyond its packet parser), the periodic baseline (200 s), and code paths no test input reaches.
 """
 import sys
 
@@ -82,6 +87,7 @@ import random
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
@@ -1133,12 +1139,196 @@ def numeric_helper_results(M, big):
     put("window_statistics", lambda: M.window_statistics(X, np.arange(0, 400, 3), 15, scaler, chunk=64))
     put("scaler_state_from", lambda: M.scaler_state_from(X, np.arange(0, 400, 2), 15, "synthetic"))
     put("array_digest", lambda: M.array_digest(X, labels))
+    packets = ["[[0, 12, 3.5], [1, -1, 1], [100, 1400, 60]]", "[[], [], []]", "[[5], [1], [0], [True]]",
+               "[[" + ", ".join(["7"] * 40) + "], [" + ", ".join(["-1"] * 40) + "], [" + ", ".join(["900"] * 40) + "]]"]
+    put("_parse_ppi", lambda: M._parse_ppi(np.array(packets, dtype=object)))
+    parts = {"train": np.arange(0, 3000), "val": np.arange(3000, 4000), "test": np.arange(4000, n)}
+    for name, ids in (("int64", rng.integers(-2 ** 62, 2 ** 62, 900)[rng.integers(0, 900, n)]),
+                      ("text", np.array([f"d{g}" for g in groups], dtype=object))):
+        put(f"_seen_flags/{name}", lambda: M._seen_flags(ids, parts))
 
     def seeded():
         M.seed_everything(123)
         return [random.random(), float(np.random.rand()), torch.rand(3)]
     put("seed_everything", seeded)
     return out
+
+
+# The pool, anchor-store and split builders write files; they run on made-up data under a temporary TETCN_DATA.
+
+def load_with_data(path, runs_dir, tag, data_root):
+    """load_module with TETCN_DATA pointing at data_root for this module only."""
+    saved = os.environ["TETCN_DATA"]
+    os.environ["TETCN_DATA"] = str(data_root)
+    try:
+        module = load_module(path, runs_dir, tag)
+    finally:
+        os.environ["TETCN_DATA"] = saved
+    if module.DATA_ROOT != Path(data_root).resolve():
+        raise SystemExit(f"{path}: DATA_ROOT is {module.DATA_ROOT}, not the temporary {data_root}")
+    return module
+
+
+def frame_view(frame):
+    return {name: [str(column.dtype), plain(column.to_numpy()) if column.dtype.kind in "biuf" else [repr(item) for item in column.tolist()]]
+            for name, column in frame.items()}
+
+
+def file_view(path):
+    """One built file in comparable form: arrays and tables by content, JSON without times and code hash, others by bytes."""
+    import numpy as np
+    import pandas as pd
+    if path.suffix == ".npy":
+        return plain(np.load(path))
+    if path.suffix == ".parquet":
+        return frame_view(pd.read_parquet(path))
+    if path.suffix == ".json":
+        return {key: value for key, value in json.loads(path.read_text()).items() if key not in ("code_sha256", "created_utc", "mtime_ns")}
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def tree_view(root):
+    return {str(path.relative_to(root)): file_view(path) for path in sorted(Path(root).rglob("*")) if path.is_file()}
+
+
+def synthetic_data(M, root):
+    """A made-up TETCN_DATA under root: small CC25 flow archives (every capture, a benign part) with their manifest,
+    and a TimeSeries24 hourly store with its subnet table. M only supplies constants and the pair hash."""
+    import numpy as np
+    import pandas as pd
+    rng = np.random.default_rng(7)
+    second, origin = M.NS_PER_SECOND, pd.Timestamp("2025-03-01").value
+
+    def stamp(times):
+        return pd.to_datetime(times).strftime("%Y-%m-%dT%H:%M:%S.%f")
+
+    def flows(source, destination, start, stop):
+        """One TCP flow per entry of source/destination in [start, stop) seconds; some arrive as two or three
+        one-way records of alternating direction (to be merged), some as a single one-way record."""
+        count = len(source)
+        kind = rng.choice(4, count, p=[0.7, 0.2, 0.05, 0.05])  # biflow, two one-way records, three, one
+        copies = np.array([1, 2, 3, 1])[kind]
+        row = np.repeat(np.arange(count), copies)
+        part = np.arange(len(row)) - np.repeat(np.cumsum(copies) - copies, copies)
+        back = part == 1
+        first = (origin + rng.integers(start * second, stop * second, count))[row] + part * (second // 5)
+        packets = rng.integers(1, 40, len(row))
+        reverse = np.where(kind[row] == 0, rng.integers(1, 40, len(row)), 0)
+        port = 40000 + row % 3
+        return pd.DataFrame({
+            "SRC_IP": np.where(back, destination[row], source[row]), "SRC_PORT": np.where(back, 23, port),
+            "DST_IP": np.where(back, source[row], destination[row]), "DST_PORT": np.where(back, port, 23), "PROTOCOL": 6,
+            "TIME_FIRST": stamp(first), "TIME_LAST": stamp(first + rng.integers(0, 3 * second, len(row))),
+            "PACKETS": packets, "PACKETS_REV": reverse, "BYTES": packets * rng.integers(40, 1500, len(row)), "BYTES_REV": reverse * 60})
+
+    def add(archive, name, frame):
+        data = frame.to_csv(index=False).encode()
+        member = tarfile.TarInfo(name)
+        member.size = len(data)
+        archive.addfile(member, io.BytesIO(data))
+
+    # Publisher files: train = hours 0-10, test = hours 10.5-14; the first capture's test file starts inside its train file.
+    folder = root / "cc25" / "ipflow"
+    folder.mkdir(parents=True)
+    with tarfile.open(folder / "botnet.tar.gz", "w:gz") as archive:
+        for position, capture in enumerate(M.CAPTURE_FAMILY):
+            source, destination = np.array([f"10.{position}.0.1", f"10.{position}.0.2"]), np.array([f"192.168.{position}.1"] * 2)
+            add(archive, f"botnet/{capture}/train.csv", flows(source.repeat(700), destination.repeat(700), 0, 36000))
+            add(archive, f"botnet/{capture}/test.csv", flows(source.repeat(250), destination.repeat(250), 37800 if position else 35400, 50400))
+    # Benign: 4000 IP pairs with a few flows each (2% are hash-sampled), and five sampled pairs with many flows.
+    source = np.array([f"172.16.{i // 250}.{i % 250 + 1}" for i in range(4000)] + ["172.16.99.9"], dtype=object)
+    destination = np.array([f"8.8.{i % 7}.{i % 11 + 1}" for i in range(4000)] + ["172.16.99.9"], dtype=object)
+    sampled = np.flatnonzero(M.pair_hash(source, destination, M.CC25_CONFIG["benign"]["hash_key"]) % np.uint64(1000) < np.uint64(20))
+    with tarfile.open(folder / "benign.tar.gz", "w:gz") as archive:
+        for name, start, stop, heavy in (("train", 0, 36000, [1500, 800, 800, 500, 80]), ("test", 37800, 50400, [1100, 300, 300, 150, 50])):
+            counts = rng.integers(1, 13, len(source))
+            counts[sampled[:5]] = heavy
+            frame = flows(source.repeat(counts), destination.repeat(counts), start, stop)
+            frame["PROTOCOL"] = np.where(rng.random(len(frame)) < 0.1, 17, 6)
+            add(archive, f"benign/{name}.csv", frame)
+    (folder / "manifest.txt").write_text("".join(
+        f"{path.name} {path.stat().st_size} md5:{hashlib.md5(path.read_bytes()).hexdigest()} made-up\n" for path in sorted(folder.glob("*.gz"))))
+    # TimeSeries24: (subnet, IP addresses, first and last active hour). Subnet 3 starts late (no early training windows:
+    # the temporal stacking split is unavailable), 4 has too few addresses, 5 ends before validation; address 999 has no subnet.
+    columns = ["n_flows", "n_packets", "tcp_udp_ratio_packets", "avg_duration"]
+    ips, hours, values, relation = [], [], [], []
+    for subnet, addresses, low, high in ((1, 12, 0, M.TS24_HOURS), (2, 12, 0, M.TS24_HOURS), (3, 11, 2700, M.TS24_HOURS),
+                                         (4, 4, 0, M.TS24_HOURS), (5, 10, 0, 3000), (None, 1, 0, M.TS24_HOURS)):
+        for address in range(addresses):
+            ip = 100 * subnet + address if subnet else 999
+            active = np.sort(rng.choice(np.arange(low, high), size=int(rng.integers(3, 900)), replace=False))
+            ips.append(np.full(len(active), ip, dtype=np.int32))
+            hours.append(active.astype(np.int16))
+            values.append(np.column_stack([rng.gamma(2.0, 50.0, len(active)), rng.gamma(2.0, 500.0, len(active)) - 5.0,
+                                           rng.random(len(active)), rng.gamma(2.0, 3.0, len(active))]).astype(np.float32))
+            if subnet:
+                relation.append((ip, subnet))
+    store = root / "derived" / "timeseries24" / "hourly_store"
+    store.mkdir(parents=True)
+    (root / "timeseries24").mkdir()
+    for name, chunks in (("ip", ips), ("time", hours), ("values", values)):
+        np.save(store / f"{name}.npy", np.concatenate(chunks))
+    (store / "done.json").write_text(json.dumps({"columns": columns, "archive_checksum": "made-up"}))
+    pd.DataFrame(relation, columns=["id_ip", "id_institution_subnet"]).to_csv(root / "timeseries24" / "ids_relationship.csv", index=False)
+
+
+def builder_results(M):
+    """The builders of one module on its copy of the made-up data: what they wrote, and what failed."""
+    out = {}
+
+    def run(name, function):
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                value = function()
+            if isinstance(value, tuple):
+                out[name] = [frame_view(frame) for frame in value]
+        except Exception as error:  # noqa: BLE001
+            out[name] = {"__error__": f"{type(error).__name__}: {error}".replace(str(M.DATA_ROOT), "<data>")}
+
+    benign = M.DATA_ROOT / "cc25" / "ipflow" / "benign.tar.gz"  # 3 MB per member: read in several chunks here, in one by prepare.
+    run("sample_benign_flows/1 MiB chunks", lambda: M.sample_benign_flows(benign, {**M.CC25_CONFIG["benign"], "read_chunk_bytes": 2 ** 20}))
+    run("prepare_cc25/30", lambda: M.prepare_cc25(30))
+    run("prepare_cc25/5", lambda: M.prepare_cc25(5))
+    run("build_cc25_anchor_store", M.build_cc25_anchor_store)
+    run("prepare_ts24/30", lambda: M.prepare_ts24(30))
+    run("build_ts24_anchor_store", M.build_ts24_anchor_store)
+    for dataset in ("cc25", "timeseries24"):
+        for design in ("temporal", "random_windows", "time_blocks"):
+            run(f"build_split/{dataset}/{design}", lambda: M.build_split(M.Pool(dataset, 30), design, 0, 30))
+    # An existing split gains the scalers of another step count (as TLS/QUIC contexts 10 and 15 do).
+    run("build_split/cc25/random_windows/15 steps", lambda: M.build_split(M.Pool("cc25", 30), "random_windows", 0, 15))
+    run("row_owner", lambda: M.SplitData("cc25", 60, "random_windows", 0, anchored=True, isolated=True).row_owner())
+    out["files"] = tree_view(M.DATA_ROOT)
+    return out
+
+
+def compare_builders(report, ref_path, cand_path, tmp):
+    started = time.time()
+    roots = [tmp / "l3_ref_data", tmp / "l3_cand_data"]
+    R = load_with_data(ref_path, tmp / "l3_ref_builders", "ref", roots[0])
+    synthetic_data(R, roots[0])
+    shutil.copytree(roots[0], roots[1])
+    ref, cand = builder_results(R), builder_results(load_with_data(cand_path, tmp / "l3_cand_builders", "cand", roots[1]))
+    errors = [(name, value["__error__"][:120]) for name, value in ref.items() if "__error__" in value]
+    report.check("pool, anchor-store and split builders on made-up CC25 archives and a made-up TimeSeries24 store (every file written)",
+                 ref == cand and not errors, f"{len(ref['files'])} files identical ({time.time() - started:.0f} s)",
+                 f"{first_difference(ref, cand)}; reference errors: {errors[:3]}")
+    files = {name: json.loads((roots[0] / "derived" / name).read_text()) if name.endswith(".json") else (roots[0] / "derived" / name).read_text()
+             for name in ("cc25/context30/merge_audit.csv", "cc25/context30/recordings.csv", "cc25/context30/window_audit.csv",
+                          "timeseries24/context30/splits/temporal_0/info.json", "cc25/context30/splits/temporal_0/info.json")
+             if (roots[0] / "derived" / name).exists()}
+    reached = []
+    with contextlib.suppress(Exception):
+        import pandas as pd
+        tables = {name: pd.read_csv(io.StringIO(text)) for name, text in files.items() if name.endswith(".csv")}
+        windows = tables["cc25/context30/window_audit.csv"]
+        reached = [tables["cc25/context30/merge_audit.csv"]["merged_pairs"].sum() > 0,
+                   tables["cc25/context30/recordings.csv"]["publisher_overlap_seconds"].max() > 0,
+                   (windows["candidate_windows"] > windows["retained_windows"]).any(),
+                   bool(files["timeseries24/context30/splits/temporal_0/info.json"]["stacking_unavailable"]),
+                   files["cc25/context30/splits/temporal_0/info.json"]["stacking_unavailable"] is None]
+    report.check("the made-up data reaches the special cases (merged one-way records, overlapping publisher files, capped benign "
+                 "windows, a split with and one without stacking part)", reached and all(reached), failure=str(reached))
 
 
 def layer_replay(report, args, ref_path, cand_path, tmp):
@@ -1207,6 +1397,7 @@ def layer_replay(report, args, ref_path, cand_path, tmp):
     report.check("numeric helpers on synthetic data (weights, samplers, subsamples, metrics, reports, step weights, gated delta rule)",
                  not bad and not errors, f"{len(ref)} results identical ({time.time() - started:.0f} s)",
                  f"differ: {bad[:6]}; reference errors: {[(n, ref[n]['__error__'][:80]) for n in errors[:3]]}")
+    compare_builders(report, ref_path, cand_path, tmp)
 
 
 # ----------------------------------------------------------------------------------------------- layer 4: training
@@ -1216,6 +1407,7 @@ PIPELINE_CASES = [  # (context, design, split, anchored, isolated)
     (30, "temporal", 0, False, False), (30, "random_windows", 0, False, False), (30, "time_blocks", 3, False, False),
     (15, "random_windows", 1, True, False), (30, "time_blocks", 2, True, False), (60, "random_windows", 0, True, "strict"),
     (90, "time_blocks", 0, True, True), (240, "temporal", 0, True, False)]
+SPLIT_BUILDS = [("temporal", 0), ("random_windows", 0), ("time_blocks", 0), ("time_blocks", 3)]
 VOLATILE = {"time_utc", "host", "pid", "code_sha256", "code_path", "slurm_job_id", "slurm_array_task", "started_utc", "finished_utc",
             "wall_seconds", "fit_seconds", "inference_ms_per_window", "queued_utc", "traceback", "seconds", "epoch_seconds",
             "combiner_fit_seconds", "since", "at"}
@@ -1480,6 +1672,41 @@ def compare_pipeline(report, R, C, data_root):
                  f"{compared} split configurations identical", " | ".join(problems[:3]))
 
 
+def compare_split_builds(report, ref_path, cand_path, tmp, data_root):
+    """build_split of reference and candidate on private copies of the real context-30 pool, and against the stored splits."""
+    started = time.time()
+    views = []
+    for tag, path in (("ref", ref_path), ("cand", cand_path)):
+        private = tmp / f"l4_{tag}_split_data"
+        (private / CC25_BASE).mkdir(parents=True)
+        for name in ("X.npy", "y.npy", "meta.parquet", "info.json"):
+            shutil.copy2(data_root / CC25_BASE / name, private / CC25_BASE / name)
+        try:
+            M = load_with_data(path, tmp / f"l4_{tag}_split_runs", tag, private)
+            for design, index in SPLIT_BUILDS:
+                M.build_split(M.Pool("cc25", 30), design, index, 30)
+                M.build_split(M.Pool("cc25", 30), design, index, 15)  # An existing split gains the scalers of another step count.
+            views.append(tree_view(private / CC25_BASE / "splits"))
+        except Exception as error:  # noqa: BLE001
+            views.append({"__error__": f"{type(error).__name__}: {error}"})
+    ref, cand = views
+    report.check("build_split on private copies of the real CC25 context-30 pool (indices, signature, seen flags, scalers, audit)",
+                 ref == cand and "__error__" not in ref, f"{len(SPLIT_BUILDS)} splits, {len(ref)} files identical ({time.time() - started:.0f} s)",
+                 str(cand.get("__error__") or first_difference(ref, cand) or ref))
+    stored = {name: file_view(data_root / CC25_BASE / "splits" / name) for name in ref if (data_root / CC25_BASE / "splits" / name).exists()}
+    if "__error__" in ref or not stored:
+        report.skip("rebuilt splits against the stored ones", "no stored splits to compare with")
+        return
+    scalers = [name for name in stored if "scaler" in name and stored[name] != ref[name]]
+    if scalers:  # Floating-point sums may differ in the last digit on another machine; indices and flags may not.
+        report.note(f"scalers computed here differ from the stored ones: {scalers}")
+    exact = {name: value for name, value in stored.items() if "scaler" not in name}
+    # Of info.json the keys the stored file has: splits built by older code lack the newer keys.
+    mine = {name: {key: ref[name].get(key) for key in value} if name.endswith(".json") else ref[name] for name, value in exact.items()}
+    report.check("the rebuilt splits equal the stored ones (indices, signature, sizes, seen flags, audit)", mine == exact,
+                 f"{len(exact)} stored files", str(first_difference(exact, mine)))
+
+
 def run_children(report, title, commands, env, logs):
     """Run reference and candidate child processes side by side; True when both ended normally."""
     processes = []
@@ -1514,6 +1741,7 @@ def layer_training(report, args, ref_path, cand_path, tmp):
     R = load_module(ref_path, tmp / "l4_ref_inproc", "ref")
     C = load_module(cand_path, tmp / "l4_cand_inproc", "cand")
     compare_pipeline(report, R, C, data_root)
+    compare_split_builds(report, ref_path, cand_path, tmp, data_root)
     cases_file = tmp / "train_cases.json"
     cases_file.write_text(json.dumps(cases))
     threads = max(1, args.threads // 2)
