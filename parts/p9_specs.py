@@ -3,7 +3,7 @@
 # --------------------------------------------------------------------------- model sizes and trial specs
 
 BASE_PARAMETERS = 25_767           # TCN of main_full.ipynb: the common base of the grid's parameter axis.
-BASE_SHAPE = {"te_width": 32, "te_layers": 2, "tcn_width": 32, "tcn_blocks": 4, "context": 30}
+BASE_SHAPE = {"te_width": 32, "te_layers": 2, "tcn_width": 32, "tcn_blocks": 4, "context": BASE_SHAPE_CONTEXT}
 FEEDFORWARD_RATIO = 4
 NUM_HEADS = 4
 CC25_TEMPORAL_TRAIN = 17_994       # Training windows of the CC25 temporal split (context 30).
