@@ -1,0 +1,35 @@
+{
+ "source": "dataset_info(dataset) and dataset_scale(dataset) of the reference on the real derived data",
+ "dataset_info": {
+  "cc25": [
+   5,
+   7
+  ],
+  "tls_year22": [
+   3,
+   180
+  ],
+  "quic22": [
+   3,
+   105
+  ],
+  "timeseries24": [
+   18,
+   237
+  ],
+  "tls_year22_flows": [
+   5,
+   160
+  ],
+  "quic22_flows": [
+   5,
+   85
+  ]
+ },
+ "dataset_scale": {
+  "cc25": 1.0,
+  "tls_year22": 41.881328559323,
+  "quic22": 39.75219520293517,
+  "timeseries24": 16.164035277634007
+ }
+}
