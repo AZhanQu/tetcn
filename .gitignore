@@ -3,3 +3,4 @@ __pycache__/
 .venv/
 logs/
 tetcn.build.py
+pages_repo/

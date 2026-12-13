@@ -17,7 +17,7 @@ cd "$WORK" || exit 1
 while true; do
   if [ -f "$SRC" ]; then
     rm -rf .git
-    git init -q -b main
+    git init -q -b main || exit 1  # Never fall through to git commands that would act on the code checkout around this folder.
     git config user.name "$OWNER"
     git config user.email "$OWNER@users.noreply.github.com"
     {

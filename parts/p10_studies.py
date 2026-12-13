@@ -617,7 +617,7 @@ def _wait_for(study, identifiers):
             study.log(f"{done} of {len(identifiers)} fits done")
             last = time.time()
         time.sleep(60)
-    study.milestone("sweep complete", {"fits": len(identifiers)})  # The name sweep_keeper.sh waits for.
+    study.milestone("sweep complete", {"fits": len(identifiers)})  # The name slurm/final_keeper.sh waits for.
 
 
 def tcn_sweep():
@@ -750,7 +750,7 @@ def context_horizon():
 # and GDN->TCN->TE, each with every combination of stage-level skips around its later stages (x + stage(x)):
 # 2 + 2 + 4 + 4 = 12 models. One shared width (a multiple of 4) for every stage, solved to the parameter target;
 # TE and GDN parts 2 layers, 4 heads, feed-forward 4 x width; TCN depth covers the context as in the TCN sweep.
-# Per-part peak learning rates: TCN 0.03, TE and GDN 0.01. GDN runs in chunked form (fla kernel on GPU).
+# Per-part peak learning rates: TCN 0.03, TE and GDN 0.01. GDN runs in chunked form.
 
 HYBRID_VARIANTS = ["tetcn", "tcnte", "gdntetcn", "gdntcnte"]
 HYBRID_LR = {"tcn": 0.03, "encoder": 0.01, "gdn": 0.01}
@@ -1051,7 +1051,7 @@ def _lr_search(study, cells, starts, neighbours, stage, seeds=LR_TUNE_SEEDS, ini
             study.log(f"{len(finished)} of {len(cells)} cells done; {sum(len(p) for p in points.values())} points queued or run")
             last = time.time()
         time.sleep(60)
-    study.milestone("sweep complete", {"cells": len(cells)})  # The name sweep_keeper.sh waits for.
+    study.milestone("sweep complete", {"cells": len(cells)})  # The name slurm/final_keeper.sh waits for.
 
 
 def lr_tune():
@@ -2234,4 +2234,4 @@ def final_study(dataset):
                       f"queued or run; {pending} with-XGBoost / horizon fits pending")
             last = time.time()
         time.sleep(60)
-    study.milestone("sweep complete", {"cells": len(cells)})  # The name sweep_keeper.sh waits for.
+    study.milestone("sweep complete", {"cells": len(cells)})  # The name slurm/final_keeper.sh waits for.

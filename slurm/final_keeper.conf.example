@@ -4,3 +4,7 @@
 # squeue reports the pending reason QOSMaxCpuPerUserLimit.
 # FarmShare: nodes CPU jobs must avoid (rye-02's network-filesystem client hung every worker there, Nov 25).
 BAD_NODES=barley-03,barley-04,rye-02
+# Three more per-machine settings are one-line files in logs/drivers/, read when a worker job starts. FarmShare's values:
+#   echo 6 > logs/drivers/gpu_procs   worker processes per GPU job (1-8)
+#   echo 3 > logs/drivers/cpu_procs   worker processes per CPU job (1-8)
+#   echo 1 > logs/drivers/gpu_mps     run the processes of a GPU job at the same time through NVIDIA MPS

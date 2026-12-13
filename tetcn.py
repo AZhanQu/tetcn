@@ -132,11 +132,8 @@ def array_digest(*arrays):
 
 
 def file_md5(path):
-    digest = hashlib.md5()
     with Path(path).open("rb") as source:
-        for chunk in iter(lambda: source.read(16 * 1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(source, "md5").hexdigest()
 
 
 def verified_archive(path):
@@ -154,11 +151,11 @@ def verified_archive(path):
     identity = {"checksum": checksum, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
     marker = path.with_name(path.name + ".verified.json")
     if marker.exists() and read_json(marker) == identity:
-        return {"path": path, "checksum": checksum, "verified": True}
+        return {"path": path, "checksum": checksum}
     if stat.st_size != size or "md5:" + file_md5(path) != checksum:
         raise IOError(f"Archive does not match its Zenodo checksum: {path}")
     write_json(marker, identity)
-    return {"path": path, "checksum": checksum, "verified": True}
+    return {"path": path, "checksum": checksum}
 
 
 def environment_record():
@@ -203,7 +200,7 @@ def evaluation_capture_balanced_weights(groups, labels):
 # Every dataset is prepared into a *pool*: X[N, T, F] float32 model features before
 # standardisation (log1p counts etc.), y[N], per-window metadata, and info.json.
 # Splits are index arrays into the pool plus a scaler fitted on that split's training
-# windows; see `build_splits`.
+# windows; see `build_split`.
 
 POOL_META_COLUMNS = ["recording_id", "capture_id", "dependency_id", "label_id", "publisher_partition",
                      "window_start_ns", "window_end_ns", "window_last_flow_end_ns"]
@@ -262,6 +259,7 @@ CC25_CONFIG = {
     "preprocessing_version": "cc25-full-flow-v1",
     "window_flows": 30, "stride_flows": 30,
     "validation_fraction": 0.20, "gap_seconds": 600, "biflow_tolerance_seconds": 1.0,
+    # max_bytes_per_member is read nowhere; it stays because this dict is part of the flow cache identity.
     "benign": {"protocols": [6], "pair_sample_per_mille": 20, "hash_key": "cc25fullbenign01",
                "max_windows_per_dependency": 20, "read_chunk_bytes": 268435456, "max_bytes_per_member": None},
     "periodic": {"aggregation_seconds": 1800, "max_benign_rows_per_split": 100000, "sample_seed": 42},
@@ -376,7 +374,6 @@ def sample_benign_flows(archive_path, benign_config):
     protocols = sorted(int(value) for value in benign_config["protocols"])
     hash_key = str(benign_config["hash_key"])
     chunk_bytes = int(benign_config["read_chunk_bytes"])
-    limit = benign_config.get("max_bytes_per_member")
     if not 0 < keep <= 1000 or chunk_bytes < 1024 * 1024 or len(hash_key) != 16:
         raise ValueError("Invalid benign sampling configuration.")
     kept, audit = [], []
@@ -399,7 +396,7 @@ def sample_benign_flows(archive_path, benign_config):
                 "protocol_records": 0, "sampled_records": 0,
             }
             first_text, last_text, remainder, consumed = None, None, b"", 0
-            budget = member.size if limit is None else min(member.size, int(limit))
+            budget = member.size
             while True:
                 block = source.read(chunk_bytes) if consumed < budget else b""
                 consumed += len(block)
@@ -408,8 +405,6 @@ def sample_benign_flows(archive_path, benign_config):
                     cut = data.rfind(b"\n") + 1
                     data, remainder = data[:cut], data[cut:]
                 else:
-                    if limit is not None and consumed >= budget and block:
-                        data = data[:data.rfind(b"\n") + 1]  # Development limit: drop the partial line.
                     remainder = b""
                 if data.strip():
                     frame = pd.read_csv(
@@ -440,7 +435,7 @@ def sample_benign_flows(archive_path, benign_config):
                     break
             stats["first_ns"] = int(iso_to_ns([first_text])[0])
             stats["last_ns"] = int(iso_to_ns([last_text])[0])
-            stats["complete_member_read"] = limit is None or member.size <= int(limit)
+            stats["complete_member_read"] = True
             audit.append(stats)
     if sorted(row["publisher_split"] for row in audit) != ["test", "train"]:
         raise ValueError("The benign archive needs one train and one test flow file.")
@@ -663,14 +658,20 @@ def cc25_flow_tables():
     return flows, audits, identity
 
 
-def prepare_cc25(context):
+def _cc25_windows(context, with_series=False):
+    """Audits, cache identity, partition manifest and the windows of `context` flows (pool and anchor store alike)."""
     flows, audits, identity = cc25_flow_tables()
     manifest = build_partition_manifest(audits["recordings"], validation_fraction=CC25_CONFIG["validation_fraction"],
                                         gap_seconds=CC25_CONFIG["gap_seconds"])
-    X, metadata, window_audit = build_flow_windows(
+    windows = build_flow_windows(
         flows, manifest, window_flows=int(context), stride_flows=int(context),
         benign_cap=CC25_CONFIG["benign"]["max_windows_per_dependency"], hash_key=CC25_CONFIG["benign"]["hash_key"],
-    )
+        with_series=with_series)
+    return audits, identity, manifest, windows
+
+
+def prepare_cc25(context):
+    audits, identity, manifest, (X, metadata, window_audit) = _cc25_windows(context)
     directory = pool_dir("cc25", context)
     directory.mkdir(parents=True, exist_ok=True)
     for name, table in {**audits, "partition_manifest": manifest, "window_audit": window_audit}.items():
@@ -689,13 +690,7 @@ def build_cc25_anchor_store():
     store = anchor_store_dir(pool)
     if (store / "info.json").exists():
         return store
-    flows, audits, identity = cc25_flow_tables()
-    manifest = build_partition_manifest(audits["recordings"], validation_fraction=CC25_CONFIG["validation_fraction"],
-                                        gap_seconds=CC25_CONFIG["gap_seconds"])
-    X, _, _, series, end, start = build_flow_windows(
-        flows, manifest, window_flows=BASE_SHAPE_CONTEXT, stride_flows=BASE_SHAPE_CONTEXT,
-        benign_cap=CC25_CONFIG["benign"]["max_windows_per_dependency"], hash_key=CC25_CONFIG["benign"]["hash_key"],
-        with_series=True)
+    X, _, _, series, end, start = _cc25_windows(BASE_SHAPE_CONTEXT, with_series=True)[3]
     rebuilt = series[end[:, None] + np.arange(-BASE_SHAPE_CONTEXT + 1, 1)[None, :]]
     if X.shape != pool.X.shape or not np.array_equal(X, np.asarray(pool.X)) or not np.array_equal(rebuilt, X):
         raise ValueError("Anchor store does not reproduce the context-30 pool windows.")
@@ -934,6 +929,14 @@ def ts24_sparse_store():
     return store
 
 
+def _ts24_dense(hours, values, default, ratio):
+    """One IP's 6718-hour series: defaults, then the recorded hours, then log1p on the count columns."""
+    dense = np.tile(default, (TS24_HOURS, 1))
+    dense[np.asarray(hours, dtype=np.int64)] = values
+    dense[:, ~ratio] = np.log1p(np.maximum(dense[:, ~ratio], 0))
+    return dense
+
+
 def prepare_ts24(context):
     """Windows of `context` hours per IP (only windows with at least one active hour), streamed to disk."""
     store = ts24_sparse_store()
@@ -985,9 +988,7 @@ def prepare_ts24(context):
     X = np.lib.format.open_memmap(directory / "X.tmp.npy", mode="w+", dtype=np.float32, shape=(total, L, len(columns)))
     rows, offset = [], 0
     for start, stop, ip, subnet, name, offsets in plan:  # Pass 2: dense series, windows written in order.
-        dense = np.tile(default, (TS24_HOURS, 1))
-        dense[np.asarray(hour_all[start:stop], dtype=np.int64)] = values_all[start:stop]
-        dense[:, ~ratio] = np.log1p(np.maximum(dense[:, ~ratio], 0))
+        dense = _ts24_dense(hour_all[start:stop], values_all[start:stop], default, ratio)
         X[offset:offset + len(offsets)] = dense[offsets[:, None] + np.arange(L)]
         offset += len(offsets)
         rows.append((np.full(len(offsets), ip), np.full(len(offsets), subnet), [name] * len(offsets), offsets))
@@ -1044,9 +1045,7 @@ def build_ts24_anchor_store():
         position = slot.get(int(ip_array[a]))
         if position is None:
             continue
-        dense = np.tile(default, (TS24_HOURS, 1))
-        dense[np.asarray(hour_all[a:b], dtype=np.int64)] = values_all[a:b]
-        dense[:, ~ratio] = np.log1p(np.maximum(dense[:, ~ratio], 0))
+        dense = _ts24_dense(hour_all[a:b], values_all[a:b], default, ratio)
         series[position * TS24_HOURS:(position + 1) * TS24_HOURS] = dense.astype(np.float16)
         written += 1
     series.flush()
@@ -1105,7 +1104,6 @@ RANDOM_SPLITS = {
     "block_min_hours": 1.0, "block_window_multiple": 4.0, "gap_seconds": 600, "max_attempts": 50,
 }
 STACKING = {"base_fraction": 0.70, "meta_start_fraction": 0.85, "gap_seconds": 600}
-CODE = {"train": 0, "val": 1, "test": 2, "meta": 2}
 
 
 def scaler_state_from(X, indices, steps, fit_partition):
@@ -1249,10 +1247,16 @@ def temporal_stacking(metadata, train_index, labels_all, n_classes):
 
 
 def _seen_flags(dependency, outer):
-    seen = set(dependency[outer["train"]].tolist())
-    val_seen = np.isin(dependency[outer["val"]], list(seen))
-    seen |= set(dependency[outer["val"]].tolist())
-    return val_seen, np.isin(dependency[outer["test"]], list(seen))
+    train, val, test = (dependency[outer[name]] for name in SPLIT_NAMES)
+    return np.isin(val, np.unique(train)), np.isin(test, np.unique(np.concatenate([train, val])))
+
+
+def _write_scalers(directory, X, outer_train, stack_train, steps, tag):
+    scaler = scaler_state_from(X, outer_train, steps, f"{tag}_train")
+    stack_scaler = (scaler_state_from(X, stack_train, steps, f"{tag}_stack_train")
+                    if len(stack_train) else {**scaler, "fit_partition": "unavailable (outer train scaler copied)"})
+    write_json(directory / f"stack_scaler_s{steps}.json", stack_scaler)
+    write_json(directory / f"scaler_s{steps}.json", scaler)  # Written last: build_split and SplitData test this file.
 
 
 def build_split(pool, design, index, steps):
@@ -1260,13 +1264,12 @@ def build_split(pool, design, index, steps):
     directory = pool.split_dir(design, index)
     if (directory / "info.json").exists():
         if not (directory / f"scaler_s{steps}.json").exists():
-            outer_train, stack_train = np.load(directory / "outer_train.npy"), np.load(directory / "stack_train.npy")
-            write_json(directory / f"scaler_s{steps}.json", scaler_state_from(pool.X, outer_train, steps, f"{design}_{index}_train"))
-            write_json(directory / f"stack_scaler_s{steps}.json",
-                       scaler_state_from(pool.X, stack_train, steps, f"{design}_{index}_stack_train"))
+            _write_scalers(directory, pool.X, np.load(directory / "outer_train.npy"), np.load(directory / "stack_train.npy"),
+                           steps, f"{design}_{index}")
         return directory
     metadata, y = pool.metadata, np.asarray(pool.y)
     n_classes = len(pool.class_names)
+    stack_problem = None
     if design == "temporal":
         if index != 0:
             raise ValueError("The temporal design has one split.")
@@ -1291,14 +1294,12 @@ def build_split(pool, design, index, steps):
         everything = np.arange(len(metadata))
         codes, outer_attempts = draw_assignment(design, metadata, everything, RANDOM_SPLITS["shares"], split_seed, y, n_classes,
                                                 blocks, lengths, RANDOM_SPLITS["gap_seconds"], RANDOM_SPLITS["max_attempts"])
-        outer = {name: np.flatnonzero(codes == CODE[name]) for name in SPLIT_NAMES}
+        outer = {name: np.flatnonzero(codes == code) for code, name in enumerate(SPLIT_NAMES)}
         inner_codes, inner_attempts = draw_assignment(design, metadata, outer["train"], RANDOM_SPLITS["stack_shares"],
                                                       split_seed + 1_000_003, y, n_classes, blocks, lengths,
                                                       RANDOM_SPLITS["gap_seconds"], RANDOM_SPLITS["max_attempts"])
         attempts, dropped = {"outer": outer_attempts, "inner": inner_attempts}, int((codes < 0).sum())
-    stack_problem = locals().get("stack_problem")
     inner = {name: np.flatnonzero(inner_codes == code) for code, name in enumerate(INNER_NAMES)}
-    inner = {name: values[np.isin(values, outer["train"])] for name, values in inner.items()}
     directory.mkdir(parents=True, exist_ok=True)
     for name, values in outer.items():
         save_npy(directory / f"outer_{name}.npy", values)
@@ -1308,11 +1309,7 @@ def build_split(pool, design, index, steps):
     val_seen, test_seen = _seen_flags(dependency, outer)
     save_npy(directory / "seen_val.npy", val_seen)
     save_npy(directory / "seen_test.npy", test_seen)
-    scaler = scaler_state_from(pool.X, outer["train"], steps, f"{design}_{index}_train")
-    stack_scaler = (scaler_state_from(pool.X, inner["train"], steps, f"{design}_{index}_stack_train")
-                    if len(inner["train"]) else {**scaler, "fit_partition": "unavailable (outer train scaler copied)"})
-    write_json(directory / f"scaler_s{steps}.json", scaler)
-    write_json(directory / f"stack_scaler_s{steps}.json", stack_scaler)
+    _write_scalers(directory, pool.X, outer["train"], inner["train"], steps, f"{design}_{index}")
     audit = []
     for scope, parts in [("outer", outer), ("stack", inner)]:
         for name, values in parts.items():
@@ -1446,9 +1443,7 @@ class SplitData:
                     rows = end[anchors] - back
                     keep = rows >= start[anchors]
                     owner[rows[keep]] = code
-            temporary = path.with_name(f"row_owner.{os.getpid()}.npy")
-            np.save(temporary, owner)
-            os.replace(temporary, path)
+            save_npy(path, owner)
         return np.load(path, mmap_mode="r")
 
 
@@ -1603,8 +1598,8 @@ def _torch():
     return torch, nn, F
 
 
-GDN_IMPLEMENTATION = os.environ.get("TETCN_GDN", "")  # "" = automatic (fla kernel on GPU, chunked on CPU).
-GDN_FLA_CHECKED = False  # The fla kernel is used automatically only once checked against the recurrence on our GPUs.
+# "" or "chunked" = chunked_gated_delta_rule; "fla" = flash-linear-attention's GPU kernel; anything else = the per-step loop.
+GDN_IMPLEMENTATION = os.environ.get("TETCN_GDN", "")
 GDN_CHUNK = 16  # Fastest overall on 2 CPU threads (Nov 1 benchmark: 3-5x the per-step loop at contexts 30-240).
 _FLA = []
 
@@ -1804,9 +1799,8 @@ def build_model(config):
 
     def gated_delta_rule(q, k, v, g, beta):
         """o_t = S_t q_t with S_t = exp(g_t) S_{t-1} + beta_t (v_t - exp(g_t) S_{t-1} k_t) k_t^T (q already scaled).
-        GPU: flash-linear-attention's chunked Triton kernel when installed; otherwise the chunked form below
-        (chunked_gated_delta_rule); GDN_IMPLEMENTATION overrides ("recurrent", "chunked", "fla")."""
-        implementation = GDN_IMPLEMENTATION or ("fla" if q.is_cuda and GDN_FLA_CHECKED and _fla() is not None else "chunked")
+        The chunked form (chunked_gated_delta_rule) unless GDN_IMPLEMENTATION says "fla" or "recurrent"."""
+        implementation = GDN_IMPLEMENTATION or "chunked"
         if implementation == "fla":
             o, _ = _fla()(q, k, v, g, beta, scale=1.0)
             return o
@@ -1926,24 +1920,10 @@ def build_model(config):
                     x = after_layer(x)
             return self.norm(x)
 
-    class InterleavedAttention(nn.Module):
+    class InterleavedAttention(LayerwiseEncoder):
         """The Transformer layers of one interleaved repeat, run one at a time between its GDN groups: the same layers
         and initialisation as LayerwiseEncoder; positions (when on) are added on entry to each layer; `norm` closes
         the repeat after the attention residual."""
-        def __init__(self, width):
-            super().__init__()
-            self.position = SinusoidalPositionalEncoding(width, max(4096, config.context)) if config.positions else None
-            self.layers = nn.ModuleList(
-                nn.TransformerEncoderLayer(d_model=width, nhead=config.num_heads, dim_feedforward=config.feedforward_dim,
-                                           dropout=config.dropout, activation="gelu", batch_first=True, norm_first=False)
-                for _ in range(config.te_layers))
-            self.norm = nn.LayerNorm(width)
-            for name, parameter in self.layers.named_parameters():
-                if parameter.ndim > 1:
-                    nn.init.xavier_uniform_(parameter)
-                elif name.endswith("bias"):
-                    nn.init.zeros_(parameter)
-
         def layer(self, index, x, padding=None):
             if self.position is not None:
                 x = self.position(x)
@@ -1980,7 +1960,6 @@ def build_model(config):
             self.config = config
             self.order = STAGES[config.variant]
             width = config.stage_width(self.order[0])
-            self.width = width
             extra = 2 * config.fourier_bands * len(config.fourier_features)
             if extra:
                 self.register_buffer("fourier_index", torch.tensor(config.fourier_features), persistent=False)
@@ -2118,39 +2097,27 @@ def parameter_count_formula(config):
     F_in, C, k = config.input_features, config.num_classes, config.tcn_kernel_size
     order = STAGES[config.variant]
     widths = {"te": config.te_width, "tcn": config.tcn_width, "gdn": config.te_width}
-    if config.stacked:
-        d, f, h, e = widths[order[0]], config.feedforward_dim, config.num_heads, GDN_EXPAND_V
-        unit = 0
-        if "gdn" in order:
-            mixer = 2 * d * d + 2 * e * d * d + 2 * d * h + 2 * h + (2 * d + e * d) * GDN_CONV + e * (d // h) + e * d * d
-            # One closing LayerNorm per GDN stage; an interleaved repeat has te_layers GDN groups, each with its own.
-            closing = config.te_layers if config.variant in INTERLEAVED else 1
-            unit += (config.gdn_layers or config.te_layers) * (mixer + 4 * d + 2 * d * f + f + d) + closing * 2 * d
-        if "te" in order:
-            unit += config.te_layers * (4 * d * d + 4 * d + 2 * d * f + f + d + 4 * d) + 2 * d
-        stem = 0
-        if config.variant in STEM_VARIANTS:  # Depthwise: k weights + 1 bias per channel and dilation, then a LayerNorm.
-            stem = len(config.dilations()) * (k * d + d + 2 * d)
-        elif "tcn" in order:
-            unit += config.tcn_blocks * (2 * (d * d * k + d) + 4 * d)
-        inputs = F_in + 2 * config.fourier_bands * len(config.fourier_features)
-        return inputs * d + d + stem + config.repeats * unit + 2 * d * config.attnres_layers + d * C + C
-    total = F_in * widths[order[0]] + widths[order[0]]
+    first, out = widths[order[0]], widths[order[-1]]
+    d, w, f, h, e = config.te_width, config.tcn_width, config.feedforward_dim, config.num_heads, GDN_EXPAND_V
+    # One sum for both forms: an original model has 1 repeat, te_layers GDN layers and no Fourier inputs, attention
+    # residuals or stem; a stacked model has one shared width, so no bridges, and no attention pooling.
+    unit = stem = 0
     if "gdn" in order:
-        d, f, h, e = config.te_width, config.feedforward_dim, config.num_heads, GDN_EXPAND_V
         mixer = 2 * d * d + 2 * e * d * d + 2 * d * h + 2 * h + (2 * d + e * d) * GDN_CONV + e * (d // h) + e * d * d
-        total += config.te_layers * (mixer + 4 * d + 2 * d * f + f + d) + 2 * d
+        # One closing LayerNorm per GDN stage; an interleaved repeat has te_layers GDN groups, each with its own.
+        closing = config.te_layers if config.variant in INTERLEAVED else 1
+        unit += (config.gdn_layers or config.te_layers) * (mixer + 4 * d + 2 * d * f + f + d) + closing * 2 * d
     if "te" in order:
-        d, f = config.te_width, config.feedforward_dim
-        layer = 4 * d * d + 4 * d + 2 * d * f + f + d + 4 * d
-        total += config.te_layers * layer + 2 * d
-    if "tcn" in order:
-        w = config.tcn_width
-        total += config.tcn_blocks * (2 * (w * w * k + w) + 4 * w)
+        unit += config.te_layers * (4 * d * d + 4 * d + 2 * d * f + f + d + 4 * d) + 2 * d
+    if config.variant in STEM_VARIANTS:  # Depthwise: k weights + 1 bias per channel and dilation, then a LayerNorm.
+        stem = len(config.dilations()) * (k * first + first + 2 * first)
+    elif "tcn" in order:
+        unit += config.tcn_blocks * (2 * (w * w * k + w) + 4 * w)
+    inputs = F_in + 2 * config.fourier_bands * len(config.fourier_features)
+    total = inputs * first + first + stem + config.repeats * unit + 2 * first * config.attnres_layers
     for before, after in zip(order, order[1:]):  # Bridges.
         if widths[before] != widths[after]:
             total += widths[before] * widths[after] + widths[after]
-    out = widths[order[-1]]
     if config.variant == "tetcn_attention":
         h = max(1, out // 2)
         total += out * h + h + h + 1
@@ -2302,11 +2269,11 @@ def final_evaluation_sample(labels):
     return (inner if first is None else first[inner]), inner
 
 
-def predict_probabilities(model, feeder, batch_size=None, positions=None):
+def predict_probabilities(model, feeder):
     torch = feeder.torch
     windows = 2048 if feeder.device.type == "cuda" else 8192  # Small peaks on a shared GPU.
-    batch_size = batch_size or max(256, windows * 30 // max(feeder.source.steps, 1))
-    positions = np.arange(len(feeder)) if positions is None else np.asarray(positions)
+    batch_size = max(256, windows * 30 // max(feeder.source.steps, 1))
+    positions = np.arange(len(feeder))
     model.eval()
     outputs = []
     with torch.inference_mode():
@@ -2865,9 +2832,7 @@ def run_stack(spec, out_dir, threads, log):
     n = len(split.class_names)
     config = {**XGB_STACK, "num_class": n, "random_state": int(spec["seed"]), "n_jobs": threads}
     combiner = XGBClassifier(**config)
-    weights = {k: evaluation_capture_balanced_weights(split.groups[v], y_all[v]) for k, v in index.items()}
-    weights["meta"] = capture_balanced_weights(split.groups[index["meta"]], y_all[index["meta"]])
-    weights["val"] = capture_balanced_weights(split.groups[index["val"]], y_all[index["val"]])
+    weights = {k: capture_balanced_weights(split.groups[index[k]], y_all[index[k]]) for k in ("meta", "val")}
     started = time.perf_counter()
     combiner.fit(probabilities["meta"].reshape(len(index["meta"]), -1), y_all[index["meta"]], sample_weight=weights["meta"],
                  eval_set=[(probabilities["val"].reshape(len(index["val"]), -1), y_all[index["val"]])],
@@ -2985,12 +2950,16 @@ def run_periodic(spec, out_dir, threads, log):
 # --------------------------------------------------------------------------- trials, queue and workers
 #
 # RUNS_ROOT/
-#   trials/<id[:2]>/<id>/   spec.json, result.json, log.txt, history.csv, checkpoint.pt, predictions.npz
-#   queue/<priority>_<id>.json      pending trials (priority: lower runs first)
+#   trials/<id[:2]>/<id>/   spec.json, result.json, log.txt, history.csv, checkpoint.pt, predictions.npz;
+#                           queued (marker: has a queue entry), result.oom.<n>.json / result.gpulost.<n>.json (kept retries)
+#   queue/<priority>_<device class>_<id>.json   pending trials (priority: lower runs first)
 #   claims/<id>                     held by the worker running it (heartbeat = mtime)
 #   registry.jsonl                  one line per finished trial (all studies)
 #   studies/<study>/trials.jsonl    which trials a study asked for, with its tags
 #   workers/<host>_<pid>.json       worker status
+#   drain                           code hashes (or "all") whose workers finish and exit
+#   gpu_roles/next_small*           hands the 10K/100K role to the next GPU worker
+#   gpu_reservations/               memory reserved by starting 10M fits
 # A trial's id is the SHA-256 of its spec (without tags), so a fit requested by two
 # studies runs once and both read the same record.
 
@@ -3358,12 +3327,6 @@ def _reserved_gb(folder, gpu, own_pid, now):
     return total
 
 
-def _atomic_write(path, record):
-    temporary = path.with_name(path.name + f".tmp{os.getpid()}")
-    temporary.write_text(json.dumps(record), encoding="utf-8")
-    os.replace(temporary, path)
-
-
 def _reserve_gpu(identifier):
     """F2: for a 10M fit, reserve its estimated GB on this GPU, then recheck free memory with the other reservations counted.
     Returns None (no reservation: not a 10M fit, or any error), the reservation's path (the fit runs; release it when it
@@ -3383,7 +3346,7 @@ def _reserve_gpu(identifier):
         gpu = f"{os.environ.get('SLURM_JOB_ID') or socket.gethostname()}:{torch.cuda.current_device()}"
         now = time.time()
         own = folder / f"{gpu.replace(':', '_')}_{os.getpid()}_{identifier}.json"
-        _atomic_write(own, {"gpu": gpu, "gb": round(need, 3), "time": now, "pid": os.getpid(), "id": identifier})
+        write_json(own, {"gpu": gpu, "gb": round(need, 3), "time": now, "pid": os.getpid(), "id": identifier}, indent=None)
         free = torch.cuda.mem_get_info()[0] / 2 ** 30
         if _fits_with_reservations(need, free, _reserved_gb(folder, gpu, os.getpid(), now)):
             return own
@@ -3411,12 +3374,12 @@ def _cpu_hours(identifier):
         return 0.0
 
 
-def _gpu_workers_waiting(fresh_seconds=120):
+def _gpu_workers_waiting():
     """True when some GPU worker reported itself idle in the last couple of minutes."""
     now = time.time()
     for entry in os.scandir(RUNS_ROOT / "workers"):
         try:
-            if now - entry.stat().st_mtime > fresh_seconds:
+            if now - entry.stat().st_mtime > 120:
                 continue
             status = read_json(Path(entry.path))
         except (OSError, ValueError):
@@ -3441,9 +3404,10 @@ def worker_loop(kind, threads, idle_exit_minutes=30, deadline_hours=46.0):
     # v10 (Nov 20): the softsign step weighting (the causal models' scheme).
     # v11 (Nov 25): the interleaved GDN hybrids (variant "igdnte"); workers started before that code ignore them.
     # v12 (Nov 25, ~6:30 PM PST): the interleaved models' second design (ModelConfig.attnres_final); older workers ignore them.
-    accepted = {"gpu": ("gpuv13", "gpuv12", "gpuv11", "gpuv10", "gpuv9", "gpuv8", "gpuv7", "gpuv6", "gpuv5", "gpuv4", "gpu", "any", "gpuv2", "anyv2", "gpuv3", "anyv3", "gpuonly"),
-                "cpu": ("cpuv13", "cpuv12", "cpuv11", "cpuv10", "cpuv9", "cpuv8", "cpuv7", "cpuv6", "cpuv5", "cpuv4", "cpu", "cpuv2", "any", "anyv2", "anyv3", "gpu", "gpuv2", "gpuv3")}[kind]
-    preferred = {"gpu": ("gpuv13", "gpuv12", "gpuv11", "gpuv10", "gpuv9", "gpuv8", "gpuv7", "gpuv6", "gpuv5", "gpuv4", "gpuonly", "gpu", "gpuv2", "gpuv3"), "cpu": ("cpuv13", "cpuv12", "cpuv11", "cpuv10", "cpuv9", "cpuv8", "cpuv7", "cpuv6", "cpuv5", "cpuv4", "cpu", "cpuv2", "any", "anyv2", "anyv3")}[kind]
+    versions = [f"v{n}" for n in range(4, 14)]
+    preferred = {"gpu": ["gpu" + v for v in versions] + ["gpuonly", "gpu", "gpuv2", "gpuv3"],
+                 "cpu": ["cpu" + v for v in versions] + ["cpu", "cpuv2", "any", "anyv2", "anyv3"]}[kind]
+    accepted = preferred + {"gpu": ["any", "anyv2", "anyv3"], "cpu": ["gpu", "gpuv2", "gpuv3"]}[kind]
     if kind == "gpu" and os.environ.get("TETCN_GPU_SOLO"):
         # A GPU job reserved for fits that need most of a GPU (class "gpuhuge"); no other worker takes them.
         accepted = preferred = ("gpuhuge",)
@@ -3455,6 +3419,7 @@ def worker_loop(kind, threads, idle_exit_minutes=30, deadline_hours=46.0):
         status_kind = "gpudedicated"
     queue = RUNS_ROOT / "queue"
     queue.mkdir(parents=True, exist_ok=True)
+    (RUNS_ROOT / "workers").mkdir(parents=True, exist_ok=True)  # A CPU worker scans it before any status file is written.
     # User, Nov 20: the next GPU worker to start runs the 10K/100K fits (queue class "gpusmall", in the order of work,
     # cheapest first) for as long as any are queued, then ordinary GPU work. One worker takes the role by renaming
     # a marker <runs>/gpu_roles/next_small* (create one per worker process to hand the role on again).
@@ -3569,13 +3534,6 @@ def worker_loop(kind, threads, idle_exit_minutes=30, deadline_hours=46.0):
     write_json(status_path, {"state": "exited", "at": utc_now(), "done": done, "kind": status_kind})
 
 
-def _peek(path):
-    try:
-        return path.read_text(encoding="utf-8")
-    except (FileNotFoundError, OSError):
-        return ""
-
-
 _KNOWN = {}  # study -> (trials.jsonl size, its (id, tags) pairs), see ensure.
 
 
@@ -3619,7 +3577,7 @@ def ensure(specs, study, priority=50, wait=True, poll_seconds=30):
 # --------------------------------------------------------------------------- model sizes and trial specs
 
 BASE_PARAMETERS = 25_767           # TCN of main_full.ipynb: the common base of the grid's parameter axis.
-BASE_SHAPE = {"te_width": 32, "te_layers": 2, "tcn_width": 32, "tcn_blocks": 4, "context": 30}
+BASE_SHAPE = {"te_width": 32, "te_layers": 2, "tcn_width": 32, "tcn_blocks": 4, "context": BASE_SHAPE_CONTEXT}
 FEEDFORWARD_RATIO = 4
 NUM_HEADS = 4
 CC25_TEMPORAL_TRAIN = 17_994       # Training windows of the CC25 temporal split (context 30).
@@ -3917,7 +3875,7 @@ class TooLargeForGPU(Exception):
     pass
 
 
-def lr_search(study, label, groups, centre, make_specs, initial_steps, max_steps=8, diagonals=True):
+def lr_search(study, label, groups, centre, make_specs, initial_steps, diagonals=True):
     """Ladder over log3 steps around `centre` ({group: rate}); `make_specs(rates)` -> specs.
 
     Returns {"scores", "best_steps", "best_rates", "journal", "records"} with every cell's records.
@@ -3943,7 +3901,7 @@ def lr_search(study, label, groups, centre, make_specs, initial_steps, max_steps
             raise TooLargeForGPU  # Every learning rate fails the same way: extending the ladder cannot help.
         return scores
 
-    bounds = [(-max_steps, max_steps)] * len(groups)
+    bounds = [(-8, 8)] * len(groups)
     try:
         scores, best, journal = extend_search(evaluate, initial_steps, bounds, steps_beyond=2, diagonals=diagonals,
                                               label=label, log=study.log)
@@ -4106,7 +4064,7 @@ def reverse_study():
     while not (reproduction.directory / "lr_phase1.json").exists():
         time.sleep(120)
     phase1 = read_json(reproduction.directory / "lr_phase1.json")
-    scheduled = lambda rates, scale=1.0: train_settings("warmup_linear", rates, scale)
+    scheduled = lambda rates: train_settings("warmup_linear", rates)
 
     def cc25_phase2(design):
         centre = {"encoder": phase1[design]["transformer_x3"]["best_rates"]["all"], "tcn": phase1[design]["tcn_x3"]["best_rates"]["all"]}
@@ -4394,23 +4352,19 @@ def sweep_specs():
     return specs
 
 
-def tcn_sweep():
-    study = Study("tcn_sweep_cc25", priority=100)
-    specs = sorted(sweep_specs(), key=lambda s: (s["_cost"], s["data"]["design"], s["seed"]))
+def _queue_ends(study, spec, cpu_ok, cpu_priority, gpu_priority, version, **resources):
+    """Queue a fit of queue class `version`: for CPU workers plus one more entry for GPU workers when cpu_ok, else for
+    GPU workers only."""
+    spec["resources"] = {"device": ("cpu" if cpu_ok else "gpu") + version, **resources}
+    identifier = ensure([spec], study.name, priority=cpu_priority if cpu_ok else gpu_priority, wait=False)[0]
     queue = RUNS_ROOT / "queue"
-    identifiers = []
-    for rank, spec in enumerate(specs):
-        cpu_ok = spec.pop("_cpu_ok")
-        spec.pop("_cost")
-        gpu_priority = 100 + len(specs) - 1 - rank  # Largest first on GPU workers...
-        cpu_priority = 100 + rank                    # ...smallest first on CPU workers.
-        spec["resources"] = {"device": "cpuv4" if cpu_ok else "gpuv4"}  # v4: only workers with this code take them.
-        identifier = ensure([spec], study.name, priority=cpu_priority if cpu_ok else gpu_priority, wait=False)[0]
-        identifiers.append(identifier)
-        if cpu_ok and not (trial_dir(identifier) / "result.json").exists() and not list(queue.glob(f"*_gpuv4_{identifier}.json")):
-            write_json(queue / f"{gpu_priority:03d}_gpuv4_{identifier}.json",
-                       {"id": identifier, "device": "gpuv4", "priority": gpu_priority})
-    study.log(f"{len(identifiers)} fits queued from both ends ({sum(1 for s in specs if s['resources']['device'] == 'cpuv4')} also on CPU)")
+    if cpu_ok and not (trial_dir(identifier) / "result.json").exists() and not list(queue.glob(f"*_gpu{version}_{identifier}.json")):
+        write_json(queue / f"{gpu_priority:03d}_gpu{version}_{identifier}.json",
+                   {"id": identifier, "device": "gpu" + version, "priority": gpu_priority})
+    return identifier
+
+
+def _wait_for(study, identifiers):
     last = 0
     while True:
         done = sum(1 for i in identifiers if (trial_dir(i) / "result.json").exists())
@@ -4420,7 +4374,21 @@ def tcn_sweep():
             study.log(f"{done} of {len(identifiers)} fits done")
             last = time.time()
         time.sleep(60)
-    study.milestone("sweep complete", {"fits": len(identifiers)})
+    study.milestone("sweep complete", {"fits": len(identifiers)})  # The name slurm/final_keeper.sh waits for.
+
+
+def tcn_sweep():
+    study = Study("tcn_sweep_cc25", priority=100)
+    specs = sorted(sweep_specs(), key=lambda s: (s["_cost"], s["data"]["design"], s["seed"]))
+    identifiers = []
+    for rank, spec in enumerate(specs):
+        cpu_ok = spec.pop("_cpu_ok")
+        spec.pop("_cost")
+        gpu_priority = 100 + len(specs) - 1 - rank  # Largest first on GPU workers...
+        cpu_priority = 100 + rank                    # ...smallest first on CPU workers.
+        identifiers.append(_queue_ends(study, spec, cpu_ok, cpu_priority, gpu_priority, "v4"))  # v4: only workers with this code take them.
+    study.log(f"{len(identifiers)} fits queued from both ends ({sum(1 for s in specs if s['resources']['device'] == 'cpuv4')} also on CPU)")
+    _wait_for(study, identifiers)
 
 
 # --------------------------------------------------------------------------- context sweep: TCN, TE, GDN
@@ -4500,30 +4468,15 @@ def context_sweep_specs():
 def context_sweep():
     study = Study("context_sweep_cc25" if CONTEXT_SWEEP_EPOCHS == 60 else f"context_sweep_{CONTEXT_SWEEP_EPOCHS}ep_cc25", priority=100)
     specs = sorted(context_sweep_specs(), key=lambda s: (s["_cost"], s["data"]["design"], s["seed"]))
-    queue = RUNS_ROOT / "queue"
     identifiers = []
     for rank, spec in enumerate(specs):
         cpu_ok = spec.pop("_cpu_ok")
         spec.pop("_cost")
         gpu_priority = 100 + len(specs) - 1 - rank  # Largest first on GPU workers, smallest first on CPU workers.
         cpu_priority = 100 + rank
-        spec["resources"] = {"device": "cpuv5" if cpu_ok else "gpuv5"}  # v5: only workers with the TE/GDN code take them.
-        identifier = ensure([spec], study.name, priority=cpu_priority if cpu_ok else gpu_priority, wait=False)[0]
-        identifiers.append(identifier)
-        if cpu_ok and not (trial_dir(identifier) / "result.json").exists() and not list(queue.glob(f"*_gpuv5_{identifier}.json")):
-            write_json(queue / f"{gpu_priority:03d}_gpuv5_{identifier}.json",
-                       {"id": identifier, "device": "gpuv5", "priority": gpu_priority})
+        identifiers.append(_queue_ends(study, spec, cpu_ok, cpu_priority, gpu_priority, "v5"))  # v5: only workers with the TE/GDN code take them.
     study.log(f"{len(identifiers)} fits queued from both ends ({sum(1 for s in specs if s['resources']['device'] == 'cpuv5')} also on CPU)")
-    last = 0
-    while True:
-        done = sum(1 for i in identifiers if (trial_dir(i) / "result.json").exists())
-        if done == len(identifiers):
-            break
-        if time.time() - last > 1800:
-            study.log(f"{done} of {len(identifiers)} fits done")
-            last = time.time()
-        time.sleep(60)
-    study.milestone("sweep complete", {"fits": len(identifiers)})
+    _wait_for(study, identifiers)
 
 
 def context_horizon():
@@ -4538,16 +4491,10 @@ def context_horizon():
         for epochs in (120, 240):
             specs.append({**spec, "train": {**spec["train"], "epochs": epochs},
                           "tags": {**spec["tags"], "stage": "context_horizon", "epochs": epochs}})
-    queue = RUNS_ROOT / "queue"
     identifiers = []
     for spec in specs:
         spec.pop("_cost")
-        cpu_ok = spec.pop("_cpu_ok")
-        spec["resources"] = {"device": "cpuv5" if cpu_ok else "gpuv5"}
-        identifier = ensure([spec], study.name, priority=50, wait=False)[0]
-        identifiers.append(identifier)
-        if cpu_ok and not (trial_dir(identifier) / "result.json").exists() and not list(queue.glob(f"*_gpuv5_{identifier}.json")):
-            write_json(queue / f"050_gpuv5_{identifier}.json", {"id": identifier, "device": "gpuv5", "priority": 50})
+        identifiers.append(_queue_ends(study, spec, spec.pop("_cpu_ok"), 50, 50, "v5"))
     study.log(f"{len(identifiers)} horizon fits queued")
     while not all((trial_dir(i) / "result.json").exists() for i in identifiers):
         time.sleep(60)
@@ -4560,7 +4507,7 @@ def context_horizon():
 # and GDN->TCN->TE, each with every combination of stage-level skips around its later stages (x + stage(x)):
 # 2 + 2 + 4 + 4 = 12 models. One shared width (a multiple of 4) for every stage, solved to the parameter target;
 # TE and GDN parts 2 layers, 4 heads, feed-forward 4 x width; TCN depth covers the context as in the TCN sweep.
-# Per-part peak learning rates: TCN 0.03, TE and GDN 0.01. GDN runs in chunked form (fla kernel on GPU).
+# Per-part peak learning rates: TCN 0.03, TE and GDN 0.01. GDN runs in chunked form.
 
 HYBRID_VARIANTS = ["tetcn", "tcnte", "gdntetcn", "gdntcnte"]
 HYBRID_LR = {"tcn": 0.03, "encoder": 0.01, "gdn": 0.01}
@@ -4656,7 +4603,6 @@ HYBRID_CPU_LIMIT = 1800  # Fits estimated longer than 30 hours on CPU (jobs last
 def hybrid_sweep():
     study = Study("hybrid_sweep_cc25", priority=100)
     specs = sorted(hybrid_sweep_specs(), key=lambda s: (s["_cost"], s["data"]["design"], s["seed"]))
-    queue = RUNS_ROOT / "queue"
     identifiers = []
     for rank, spec in enumerate(specs):
         cpu_ok = spec.pop("_cpu_ok")
@@ -4667,23 +4613,9 @@ def hybrid_sweep():
         gpu_priority = 999 - (cpu_priority - 100)
         # v6: only workers with the hybrid/skip code take them; cpu_hours lets CPU workers skip fits that would
         # outlast their job.
-        spec["resources"] = {"device": "cpuv6" if cpu_ok else "gpuv6", "cpu_hours": cpu_hours}
-        identifier = ensure([spec], study.name, priority=cpu_priority if cpu_ok else gpu_priority, wait=False)[0]
-        identifiers.append(identifier)
-        if cpu_ok and not (trial_dir(identifier) / "result.json").exists() and not list(queue.glob(f"*_gpuv6_{identifier}.json")):
-            write_json(queue / f"{gpu_priority:03d}_gpuv6_{identifier}.json",
-                       {"id": identifier, "device": "gpuv6", "priority": gpu_priority})
+        identifiers.append(_queue_ends(study, spec, cpu_ok, cpu_priority, gpu_priority, "v6", cpu_hours=cpu_hours))
     study.log(f"{len(identifiers)} fits queued from both ends ({sum(1 for s in specs if s['resources']['device'] == 'cpuv6')} also on CPU)")
-    last = 0
-    while True:
-        done = sum(1 for i in identifiers if (trial_dir(i) / "result.json").exists())
-        if done == len(identifiers):
-            break
-        if time.time() - last > 1800:
-            study.log(f"{done} of {len(identifiers)} fits done")
-            last = time.time()
-        time.sleep(60)
-    study.milestone("sweep complete", {"fits": len(identifiers)})
+    _wait_for(study, identifiers)
 
 
 # --------------------------------------------------------------------------- confirmation
@@ -4773,30 +4705,15 @@ def confirm_specs():
 def confirm():
     study = Study("confirm_cc25", priority=100)
     specs = sorted(confirm_specs(), key=lambda s: (s["_cost"], s["data"]["design"], s["seed"]))
-    queue = RUNS_ROOT / "queue"
     identifiers = []
     for rank, spec in enumerate(specs):
         cpu_ok = spec.pop("_cpu_ok")
         cpu_hours = round(spec.pop("_cost") / 60, 2)
         cpu_priority = 100 + rank * 899 // max(1, len(specs) - 1)  # As in hybrid_sweep: smallest first on CPU,
         gpu_priority = 999 - (cpu_priority - 100)                   # largest first on GPU.
-        spec["resources"] = {"device": "cpuv6" if cpu_ok else "gpuv6", "cpu_hours": cpu_hours}
-        identifier = ensure([spec], study.name, priority=cpu_priority if cpu_ok else gpu_priority, wait=False)[0]
-        identifiers.append(identifier)
-        if cpu_ok and not (trial_dir(identifier) / "result.json").exists() and not list(queue.glob(f"*_gpuv6_{identifier}.json")):
-            write_json(queue / f"{gpu_priority:03d}_gpuv6_{identifier}.json",
-                       {"id": identifier, "device": "gpuv6", "priority": gpu_priority})
+        identifiers.append(_queue_ends(study, spec, cpu_ok, cpu_priority, gpu_priority, "v6", cpu_hours=cpu_hours))
     study.log(f"{len(identifiers)} fits queued from both ends ({sum(1 for s in specs if s['resources']['device'] == 'cpuv6')} also on CPU)")
-    last = 0
-    while True:
-        done = sum(1 for i in identifiers if (trial_dir(i) / "result.json").exists())
-        if done == len(identifiers):
-            break
-        if time.time() - last > 1800:
-            study.log(f"{done} of {len(identifiers)} fits done")
-            last = time.time()
-        time.sleep(60)
-    study.milestone("sweep complete", {"fits": len(identifiers)})  # The name sweep_keeper.sh waits for.
+    _wait_for(study, identifiers)
 
 
 # --------------------------------------------------------------------------- learning-rate tuning
@@ -4819,11 +4736,16 @@ def _lr_point_spec(base, exponents, seed, stage="lr_tune"):
     return {**spec, "train": {**spec["train"], "learning_rates": scaled}, "seed": seed, "tags": tags}
 
 
+def _band_share(cpu_minutes):
+    """A fit's place inside a priority band, 0 to 1: cheapest first."""
+    return min(1.0, math.log1p(cpu_minutes) / math.log1p(HYBRID_CPU_LIMIT))
+
+
 def _queue_both(study, spec, cpu_minutes, cpu_ok, band=(100, 999), version="v6", gpu_band=None):
     """Queue for CPU (cheapest first) and GPU (dearest first) workers, as the context and hybrid sweeps do, with
     priorities inside band (lower runs first); gpu_band, when given, places the GPU entry in another band."""
     low, high = band
-    share = min(1.0, math.log1p(cpu_minutes) / math.log1p(HYBRID_CPU_LIMIT))
+    share = _band_share(cpu_minutes)
     cpu_priority = low + int((high - low) * share)
     gpu_low, gpu_high = gpu_band or band
     gpu_priority = gpu_high - int((gpu_high - gpu_low) * share)
@@ -4886,7 +4808,7 @@ def _lr_search(study, cells, starts, neighbours, stage, seeds=LR_TUNE_SEEDS, ini
             study.log(f"{len(finished)} of {len(cells)} cells done; {sum(len(p) for p in points.values())} points queued or run")
             last = time.time()
         time.sleep(60)
-    study.milestone("sweep complete", {"cells": len(cells)})  # The name sweep_keeper.sh waits for.
+    study.milestone("sweep complete", {"cells": len(cells)})  # The name slurm/final_keeper.sh waits for.
 
 
 def lr_tune():
@@ -4953,21 +4875,8 @@ def confirm_temporal():
         cpu_ok = hybrid_memory_gb(model, context, base["train"]["micro_batch"]) <= SWEEP_CPU_GB and cpu_minutes <= HYBRID_CPU_LIMIT
         identifiers += [_queue_both(study, _lr_point_spec(base, exponents, seed, "confirm_temporal"), cpu_minutes, cpu_ok)
                         for seed in CONFIRM_T_SEEDS]
-    _wait_for(study, identifiers)
-
-
-def _wait_for(study, identifiers):
     study.log(f"{len(identifiers)} fits queued ({sum(1 for i in identifiers if (trial_dir(i) / 'result.json').exists())} already done)")
-    last = 0
-    while True:
-        done = sum(1 for i in identifiers if (trial_dir(i) / "result.json").exists())
-        if done == len(identifiers):
-            break
-        if time.time() - last > 1800:
-            study.log(f"{done} of {len(identifiers)} fits done")
-            last = time.time()
-        time.sleep(60)
-    study.milestone("sweep complete", {"fits": len(identifiers)})  # The name sweep_keeper.sh waits for.
+    _wait_for(study, identifiers)
 
 
 # User, Nov 7: finer and wider learning-rate tuning of the six confirmation hybrids (TCNTE+TE and the five GDN hybrids;
@@ -5043,10 +4952,9 @@ FINAL_CAUSAL = "causal_"
 FINAL_MODELS += [FINAL_CAUSAL + name for name in ("transformer", "tetcn", "gdntetcn+te+tcn")]
 # User, Nov 25 (4:10 AM PST): "Let's add the iGDNTE architecture and its causal variant to the project." The interleaved
 # GDN hybrid without TCN (variant "igdnte", parts/p5_models.py) with the skip around each Transformer layer, and its
-# causal twin with the causal models' usual settings. Treated like the other GDN hybrids: sizes from final_model (9 GDN
-# layers, 3 Transformer layers and 1 attention residual per repeat), two learning-rate parts (gdn; encoder) that start at
-# the same-size GDN and TE (causal: cTE) rates, the hybrids' queue bands and stop rules, GPU-only at 1M, axis-only
-# steps from 100K. Their fits queue as class v11, which only workers started on this code take.
+# causal twin with the causal models' usual settings. Treated like the other GDN hybrids: two learning-rate parts (gdn;
+# encoder) that start at the same-size GDN and TE (causal: cTE) rates, the hybrids' queue bands and stop rules, GPU-only
+# at 1M. Current sizes and queue class: see the second design below.
 FINAL_INTERLEAVED = "igdnte+te"
 # User, Nov 25 (~6:15 PM PST): "Lets switch all of them over to ((GDN x1) -> TE) x1 with an Attention Residual at the end. Try
 # to keep FF at around 2x and the width similar to TE or GDN alone. If the parameters are too high or too low, please use
@@ -5108,7 +5016,7 @@ def final_causal_study_best(dataset, context, scheme):
     """The causal TE's best 10K rates in the step-weighting study for a scheme (validation F1 over complete points)."""
     path = RUNS_ROOT / "studies" / STEPWEIGHTS_STUDY / "trials.jsonl"
     points, seen = {}, set()
-    for row in (read_jsonl(path) if path.exists() else []):
+    for row in read_jsonl(path):
         tags = row["tags"]
         if row["id"] in seen or tags["variant"] != FINAL_CAUSAL + "transformer" or tags["step_weights"] != scheme \
                 or tags["context"] != context:
@@ -5233,8 +5141,9 @@ def final_stem_model(name, budget, dataset, context, network_share=1.0):
 #      at a time) until every single-step neighbour of the best point is done and worse.
 #   3. With XGBoost: when a setting's search ends, the smaller network (75% of the budget) is fitted at the best
 #      rates on the inner training part and XGBoost on the held-out inner part.
-# Every point: 5 random-window splits x seeds 42-44 = 15 fits, score = mean validation macro F1. Small fits (10K, 100K; TLS/QUIC 10K only) are
-# queued for CPU workers too; 1M and 10M run on GPU workers only.
+# Every point: 5 random-window splits x seeds 42-44 = 15 fits, score = mean validation macro F1. Fits may also run on CPU
+# workers where final_cpu_plan allows: CC25 up to 1M and TLS/QUIC up to 100K, except GDN-family models at 1M; 10M runs on
+# GPU workers only.
 FINAL_SEEDS = [42, 43, 44]
 FINAL_DESIGN = "random_windows"
 FINAL_SPLITS = [0, 1, 2, 3, 4]
@@ -5311,7 +5220,7 @@ def _final_grid_starts(study):
     """Starts recorded since the re-grid: setting -> {part: whole steps n of 0.01 x 3^n} (the last line per setting)."""
     starts = {}
     path = study.directory / "grid_starts.jsonl"
-    for line in (read_jsonl(path) if path.exists() else []):
+    for line in read_jsonl(path):
         starts[tuple(line["cell"])] = {group: int(n) for group, n in line["steps"].items()}
     return starts
 # User, Nov 13: "focus on 1M and below for now". Settings at these budgets are not started or continued, their
@@ -5375,14 +5284,6 @@ FINAL_GPU_RESUMED = {30: {1_000_000}}
 # User, Nov 20 (5:10 AM PST): "Train the causal models on CC25 as well, use TE rates for cTE and the component rates for
 # hybrids" (the start rules of final_start; CC25's 1 SD plateau and 2 SD component rules apply as for its other models).
 FINAL_CAUSAL_DATASETS = {"tls_year22", "quic22", "cc25"}
-# User, Nov 20 (5:15 AM PST): "We don't need to tune causal models for CC25"; then (5:35 AM PST): "We can search the grid
-# around the CC25 causal models too but don't continue searching unless extremely big changes in validation". On CC25
-# a causal setting runs one round: its start (cTE: the same-size TE's best; hybrids: the same-size components' bests,
-# cTE for the Transformer part) and the points one factor of 3 away in one part. It ends there (rule "limited_grid";
-# best = the round's best, CC25's 2 SD component rule for hybrids) unless the round's best beats the start by more
-# than FINAL_CAUSAL_LIMITED_SDS SDs (of the best point's fits); then the usual CC25 search continues.
-FINAL_CAUSAL_LIMITED_DATASETS = set()  # User, Nov 20 (8:10 AM PST): policy (b) replaces the 3 SD rule (below).
-FINAL_CAUSAL_LIMITED_SDS = 3
 # User, Nov 20 (8:10 AM PST), policy (b): CC25's causal settings follow CC25's 1 SD plateau rule like its other models
 # (a round's best with a tried neighbour more than 1 SD below it keeps searching); and the plateau stop also applies to
 # these four non-causal TLS/QUIC searches, whatever rule their earlier decisions were made under.
@@ -5440,7 +5341,7 @@ def _final_active_ids():
     now = time.time()
     for claim in (RUNS_ROOT / "claims").iterdir():
         try:
-            if "." not in claim.name and now - claim.stat().st_mtime < 1200:
+            if "." not in claim.name and now - claim.stat().st_mtime < STALE_CLAIM_SECONDS:
                 active.add(claim.name)
         except FileNotFoundError:
             pass
@@ -5534,22 +5435,6 @@ def final_cpu_plan(dataset, tags):
     cpu_minutes = final_cpu_minutes(name, budget) * (1 if dataset == "cc25" else 8) * tags.get("length", 1)
     cpu_ok = budget <= FINAL_CPU_BUDGET[dataset] and cpu_minutes <= HYBRID_CPU_LIMIT
     if dataset != "cc25" and name not in FINAL_BASE and budget > FINAL_CPU_HYBRID_BUDGET:
-        cpu_ok = False
-    if budget >= 1_000_000 and "gdn" in name:
-        cpu_ok = False
-    if budget >= 10_000_000:  # Dec 3: 10M fits are GPU-only (see final_queue).
-        cpu_ok = False
-    return cpu_minutes, cpu_ok
-
-
-def final_queue(study, dataset, spec, band):
-    budget, name = spec["tags"]["budget"], spec["tags"]["variant"]
-    off = {group: rate for group, rate in spec["train"]["learning_rates"].items() if not final_on_grid(rate)}
-    if off:  # User, Nov 22: "do not deviate from 0.01x3^n". Nothing off the grid is ever queued.
-        raise RuntimeError(f"final_queue refused {dataset} {name} {budget} context {spec['tags']['context']}: rates {off} are off the 0.01 x 3^n grid")
-    cpu_minutes = final_cpu_minutes(name, budget) * (1 if dataset == "cc25" else 8) * spec["tags"].get("length", 1)
-    cpu_ok = budget <= FINAL_CPU_BUDGET[dataset] and cpu_minutes <= HYBRID_CPU_LIMIT
-    if dataset != "cc25" and spec["tags"]["variant"] not in FINAL_BASE and budget > FINAL_CPU_HYBRID_BUDGET:
         # Nov 12 smoke test: a 100K GDN hybrid needs over 2 h on CPU to score 9M TLS flows.
         # User, Nov 19: the 10K hybrids on TLS and QUIC may run on CPU (the CPUs were idle, the GPUs the bottleneck).
         cpu_ok = False
@@ -5562,11 +5447,20 @@ def final_queue(study, dataset, spec, band):
         # longer on CPU than a 48-hour job and cannot resume, so it gets GPU entries only: no CPU entry, and no extra classes
         # (gpusec, gpusmall: final_secondary_entry and final_small_entry already return for budgets above 100K).
         cpu_ok = False
+    return cpu_minutes, cpu_ok
+
+
+def final_queue(study, dataset, spec, band):
+    budget, name = spec["tags"]["budget"], spec["tags"]["variant"]
+    off = {group: rate for group, rate in spec["train"]["learning_rates"].items() if not final_on_grid(rate)}
+    if off:  # User, Nov 22: "do not deviate from 0.01x3^n". Nothing off the grid is ever queued.
+        raise RuntimeError(f"final_queue refused {dataset} {name} {budget} context {spec['tags']['context']}: rates {off} are off the 0.01 x 3^n grid")
+    cpu_minutes, cpu_ok = final_cpu_plan(dataset, spec["tags"])
     if final_parts(name)[0] in STEM_VARIANTS:
         # Nov 27 (user): "run experiments on 100k TLS/QUIC only on CPU". Class cpuv13 (the code that knows the stem), no
         # GPU entry, no extra classes; the with-XGBoost arm after the network fits.
         low, high = FINAL_STEM_CPU_BAND if spec["tags"]["arm"] == "network" else (900, 900)
-        priority = low + int((high - low) * min(1.0, math.log1p(cpu_minutes) / math.log1p(HYBRID_CPU_LIMIT)))
+        priority = low + int((high - low) * _band_share(cpu_minutes))
         spec["resources"] = {"device": "cpuv13", "cpu_hours": round(cpu_minutes / 60, 2)}
         return ensure([spec], study.name, priority=priority, wait=False)[0]
     band = final_context_band(final_band(dataset, spec["tags"], band), spec["tags"]["context"])
@@ -5608,7 +5502,7 @@ def final_small_entry(identifier, tags, cpu_minutes, band):
     if tags["budget"] > 100_000 or (trial_dir(identifier) / "result.json").exists():
         return False
     low, high = band
-    priority = low + int((high - low) * min(1.0, math.log1p(cpu_minutes) / math.log1p(HYBRID_CPU_LIMIT)))
+    priority = low + int((high - low) * _band_share(cpu_minutes))
     entry = RUNS_ROOT / "queue" / f"{priority:03d}_{FINAL_SMALL_CLASS}_{identifier}.json"
     if not entry.exists():
         write_json(entry, {"id": identifier, "device": FINAL_SMALL_CLASS, "priority": priority})
@@ -5641,7 +5535,6 @@ def final_secondary_entry(dataset, identifier, tags):
                     + (1 if "gdn" in tags["variant"] else 0) + (100 if tags.get("arm") == "with_xgboost" else 0))
     else:
         priority = ((100 if tags["budget"] <= 10_000 else 300 if tags["variant"] in FINAL_BASE else 500)
-                    - (50 if tags["variant"] == FINAL_CAUSAL + "transformer" else 0)
                     + (100 if tags.get("arm") == "with_xgboost" else 0) + int(tags["context"]))
     priority = final_context_priority(priority, tags["context"])
     entry = RUNS_ROOT / "queue" / f"{priority:03d}_{FINAL_SECONDARY_CLASS}_{identifier}.json"
@@ -5663,7 +5556,6 @@ def final_secondary_entry(dataset, identifier, tags):
 # - TETCN: exactly its components' same-size bests in 6 of 6; causal TETCN in 3 of 6 and within one step otherwise.
 # - GDN hybrids (causal or not): the TCN part one or two steps above the TCN's own best in 7 of 7 searches, the TE
 #   part at the components' rate, the GDN part one step lower at 10K (4 of 4) and level at 100K (3 of 3).
-# FINAL_START_OFFSETS: steps added to the components' rates for the start of a hybrid on these datasets.
 FINAL_PREDICTED_STEPS_PER_BUDGET = -1  # Steps of the best rate per 10x parameters (base models).
 FINAL_OFFSET_DATASETS = {"tls_year22", "quic22"}
 
@@ -5773,19 +5665,15 @@ def final_10m_hybrid_start(dataset, name, context, finished):
 
 def final_start(dataset, key, finished):
     """Start rates of a cell (name, budget, context), or None while the cells it starts from are not done.
-    User, Nov 15: above the smallest budget every model starts at its own best rates one size down on the
-    same dataset (before: hybrids started from the base models of the same size, TLS/QUIC from CC25's same
-    setting). The smallest budget keeps its old start: CC25 base models the earlier tuned rates, CC25 hybrids
-    their base models' bests, TLS/QUIC the CC25 best of the same setting. Settings that had already started
-    keep the start they began with (see _final_started_starts).
-    User, Nov 20: hybrids at 100K start at the best 100K rates of their component base models on the same
-    dataset and context (on TLS/QUIC the 10K hybrids' bests equalled their components' bests).
+    Base models at the smallest budget: on CC25 the earlier tuned rate (lr_tune_cc25, random windows); on TLS/QUIC the
+    CC25 best of the same setting (waits for it).
     User, Nov 20 (2:30 AM PST), for settings not yet started: "Base models: Start with 1/3 of the best learning rate
     of the same model 1 size smaller. cTE: Start with the best TE LR of the same size model. Hybrid models: Start
     with the learning rates of the same-size components" (a causal hybrid's Transformer part: the cTE's best).
     User, Nov 22: predicted starts. Where a rate above comes from a setting that is not tuned yet, its predicted rate
     is used (final_predicted_rate) so nothing waits, and TLS/QUIC GDN hybrids start at their components' rates moved
-    by final_start_offsets. Only the smallest budget still waits (for CC25's setting)."""
+    by final_start_offsets. Only the smallest budget still waits (for CC25's setting).
+    A setting that has already started keeps its recorded start (grid_starts.jsonl, _final_started_starts)."""
     name, budget, context = key
     position = FINAL_BUDGETS.index(budget)
     if name == FINAL_CAUSAL + "transformer" and position > 0:
@@ -5806,19 +5694,15 @@ def final_start(dataset, key, finished):
     if dataset != "cc25":  # Waits for the CC25 setting (the three drivers may run side by side).
         decision = _final_decisions("cc25").get(key)
         return decision["rates"] if decision else None
-    if name in FINAL_BASE:
-        tuned = {tuple(d["cell"]): d["rates"] for d in map(json.loads, open(RUNS_ROOT / "studies" / "lr_tune_cc25" / "decisions.jsonl"))}
-        return tuned[(name.removeprefix(FINAL_CAUSAL), FINAL_DESIGN, context)]  # A causal TE: the TE's rate.
-    groups = final_groups(name)
-    bases = [finished.get((final_base_of(name, group), budget, context)) for group in groups]
-    return None if None in bases else {group: base["rates"]["all"] for group, base in zip(groups, bases)}
+    tuned = {tuple(d["cell"]): d["rates"] for d in map(json.loads, open(RUNS_ROOT / "studies" / "lr_tune_cc25" / "decisions.jsonl"))}
+    return tuned[(name, FINAL_DESIGN, context)]
 
 
 def _final_started_starts(study):
     """Start rates of the settings already in the study's trial list: the rates of their zero-step point."""
     starts = {}
     path = study.directory / "trials.jsonl"
-    for row in (read_jsonl(path) if path.exists() else []):
+    for row in read_jsonl(path):
         tags = row["tags"]
         key = (tags["variant"], tags["budget"], tags["context"])
         if key in starts or tags.get("stage") not in ("final", FINAL_STEM_STAGE) or tags.get("arm") != "network" or any(tags.get("lr_exponents") or [1]):
@@ -5831,7 +5715,7 @@ def _final_existing_points(study):
     """Learning-rate points already in the study's trial list: setting -> {steps: [trial ids]} (network arm only)."""
     found, seen = {}, set()
     path = study.directory / "trials.jsonl"
-    for row in (read_jsonl(path) if path.exists() else []):
+    for row in read_jsonl(path):
         tags = row["tags"]
         if row["id"] in seen or tags.get("stage") not in ("final", FINAL_STEM_STAGE) or tags.get("arm") != "network":
             continue
@@ -5956,6 +5840,7 @@ def final_study(dataset):
         for line in map(json.loads, open(study.directory / "decisions.jsonl")):
             if line.get("rule") == "one_part_cycle":
                 continue  # Says nothing about the older rules (and ~40 such lines were written for older decisions on Nov 30).
+            # "limited_grid": a one-round rule for CC25's causal settings (Nov 20, replaced the same morning); two old decisions carry it.
             (legacy.discard if line.get("rule") in (FINAL_PLATEAU_RULE, "limited_grid") else legacy.add)(tuple(line["cell"]))
             before_cycle.add(tuple(line["cell"]))
     last = 0
@@ -5999,7 +5884,6 @@ def final_study(dataset):
                     scores[exponents] = score
                     spreads[exponents] = spread
             zero = (0,) * len(starts[key])
-            limited = final_parts(name)[2] and dataset in FINAL_CAUSAL_LIMITED_DATASETS
             top = None
             if key in before_cycle and not base:
                 # Decided already, so every point its rule needed is finished. Unfinished points are leftovers (352 fits were
@@ -6031,14 +5915,9 @@ def final_study(dataset):
                 continue  # Expand only from complete rounds.
             else:
                 best = max(scores, key=scores.get)
-                round_one = {zero, *_axis_neighbours(zero)}
-                stop_here = (limited and top is None and set(scores) <= round_one
-                             and not (best != zero and scores[best] - scores[zero] > FINAL_CAUSAL_LIMITED_SDS * spreads[best]))
-                wanted = [] if top is not None or stop_here else _axis_neighbours(best)
+                wanted = [] if top is not None else _axis_neighbours(best)
                 centre, cycled = None, False
-                if stop_here:
-                    pass
-                elif top is None and not base and key in before_cycle:
+                if top is None and not base and key in before_cycle:
                     move = final_hybrid_step(scores, spreads, axis_only=final_axis_only(name, budget))
                     if move[0] == "done":
                         best, centre, wanted = move[1], move[2], []
@@ -6052,12 +5931,6 @@ def final_study(dataset):
                         best, wanted = move[1], []
                     else:
                         wanted = move[1]
-                elif top is None and len(best) > 1 and all(w in scores for w in wanted):
-                    # User, Nov 16: once the one-part-at-a-time search has settled, also try the diagonal
-                    # neighbours of the best point (two or three parts changed together). If one of them is
-                    # better the search goes on from it, so a hybrid ends only when all 3^k - 1 points
-                    # around its best (8 for two parts, 26 for three) are done and worse.
-                    wanted = _grid_neighbours(best)
                 component = final_component_point(dataset, key, starts[key], finished) if all(w in scores for w in wanted) else None
                 if component == "wait":
                     continue  # A base model of the same size is not tuned yet.
@@ -6072,9 +5945,6 @@ def final_study(dataset):
                     rates = final_rates(starts[key], best)
                     finished[key] = {"best": list(best), "rates": rates, "start": starts[key], "val_f1": scores[best], "points": len(scores)}
                     note = ""
-                    if stop_here:
-                        finished[key].update(rule="limited_grid")
-                        note += " (one round around the start; no neighbour beat it by more than 3 SD)"
                     if top is not None:
                         finished[key].update(rule=FINAL_PLATEAU_RULE)
                         note += f" (1 SD plateau: every tried neighbour within {spreads[search_best]:.4f})"
@@ -6121,7 +5991,7 @@ def final_study(dataset):
                       f"queued or run; {pending} with-XGBoost / horizon fits pending")
             last = time.time()
         time.sleep(60)
-    study.milestone("sweep complete", {"cells": len(cells)})  # The name sweep_keeper.sh waits for.
+    study.milestone("sweep complete", {"cells": len(cells)})  # The name slurm/final_keeper.sh waits for.
 
 
 # --------------------------------------------------------------------------- summaries
@@ -6246,8 +6116,12 @@ def main(argv=None):
     worker.add_argument("--threads", type=int, default=2)
     worker.add_argument("--idle-exit-minutes", type=float, default=30)
     worker.add_argument("--deadline-hours", type=float, default=46)
+    studies = {"repro": reproduction_study, "reverse": reverse_study, "grid": grid_study, "all": all_stages,
+               "tcn_sweep": tcn_sweep, "context_sweep": context_sweep, "context_horizon": context_horizon, "hybrid_sweep": hybrid_sweep, "confirm": confirm, "lr_tune": lr_tune, "lr_grid": lr_grid, "confirm_temporal": confirm_temporal, "lr_wide": lr_wide, "lr_tune_seeds": lr_tune_seeds,
+               "final_cc25": lambda: final_study("cc25"), "final_tls_year22": lambda: final_study("tls_year22"),
+               "final_quic22": lambda: final_study("quic22")}
     study = commands.add_parser("study", help="Run a study driver (restartable).")
-    study.add_argument("name", choices=["repro", "reverse", "grid", "all", "tcn_sweep", "context_sweep", "context_horizon", "hybrid_sweep", "confirm", "lr_tune", "lr_grid", "confirm_temporal", "lr_wide", "lr_tune_seeds", "final_cc25", "final_tls_year22", "final_quic22"])
+    study.add_argument("name", choices=list(studies))
     commands.add_parser("status", help="Queue and registry summary.")
     summarize = commands.add_parser("summarize", help="Write CSV/JSON tables of every study.")
     summarize.add_argument("--out", default=str(Path(__file__).resolve().parent / "results"))
@@ -6272,10 +6146,7 @@ def main(argv=None):
                         for _ in range(args.processes)]
             sys.exit(wait_for_workers(children, sharing) if sharing else max(child.wait() for child in children))
     elif args.command == "study":
-        {"repro": reproduction_study, "reverse": reverse_study, "grid": grid_study, "all": all_stages,
-         "tcn_sweep": tcn_sweep, "context_sweep": context_sweep, "context_horizon": context_horizon, "hybrid_sweep": hybrid_sweep, "confirm": confirm, "lr_tune": lr_tune, "lr_grid": lr_grid, "confirm_temporal": confirm_temporal, "lr_wide": lr_wide, "lr_tune_seeds": lr_tune_seeds,
-         "final_cc25": lambda: final_study("cc25"), "final_tls_year22": lambda: final_study("tls_year22"),
-         "final_quic22": lambda: final_study("quic22")}[args.name]()
+        studies[args.name]()
     elif args.command == "status":
         queue_status()
     elif args.command == "summarize":
