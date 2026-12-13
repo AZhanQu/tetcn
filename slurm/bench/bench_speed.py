@@ -12,8 +12,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
-sys.path.insert(0, "/home/users/azq/tetcn")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import tetcn as T
 import torch
 import torch.nn.functional as F

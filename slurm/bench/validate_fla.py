@@ -7,8 +7,9 @@ and the timings are taken while the worker's six fits share the GPU, as real fit
 import statistics
 import sys
 import time
+from pathlib import Path
 
-sys.path.insert(0, "/home/users/azq/tetcn")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import torch
 
 torch.cuda.set_per_process_memory_fraction(0.12, 0)  # About 5.5 GB of the L40S at most: it fails before the fits can.
@@ -205,8 +206,8 @@ if __name__ == "__main__":
     if fla is None:
         sys.exit(1)
     rule_check()
-    gains = [model_check("CC25 1M GDNTETCN (5 repeats, width 32)", "gdntetcn+te+tcn", 1_000_000, "cc25"),
-             model_check("TLS 1M GDNTETCN (5 repeats, width 32, padded flows)", "gdntetcn+te+tcn", 1_000_000, "tls_year22"),
-             model_check("TLS 100K GDNTETCN (2 repeats, width 14, padded flows)", "gdntetcn+te+tcn", 100_000, "tls_year22"),
-             model_check("CC25 1M GDN (5 repeats of 2 layers, width 76)", "gdn", 1_000_000, "cc25")]
+    model_check("CC25 1M GDNTETCN (5 repeats, width 32)", "gdntetcn+te+tcn", 1_000_000, "cc25")
+    model_check("TLS 1M GDNTETCN (5 repeats, width 32, padded flows)", "gdntetcn+te+tcn", 1_000_000, "tls_year22")
+    model_check("TLS 100K GDNTETCN (2 repeats, width 14, padded flows)", "gdntetcn+te+tcn", 100_000, "tls_year22")
+    model_check("CC25 1M GDN (5 repeats of 2 layers, width 76)", "gdn", 1_000_000, "cc25")
     print(f"\n{time.strftime('%F %T')} done; peak GPU memory of this test {torch.cuda.max_memory_allocated() >> 20} MiB", flush=True)

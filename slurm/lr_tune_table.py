@@ -4,21 +4,22 @@ Writes results/lr_tune_points.csv, results/lr_tune_table.md, results/lr_tune_del
 Run: .venv/bin/python slurm/lr_tune_table.py
 """
 import csv
-import importlib.util
 import json
 import statistics
+import sys
 from collections import defaultdict
+from pathlib import Path
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from scipy import stats
 
-spec = importlib.util.spec_from_file_location("t", "/home/users/azq/tetcn/tetcn.py")
-t = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(t)
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import tetcn as t  # noqa: E402
 
-OUT = "/home/users/azq/tetcn/results"
+OUT = ROOT / "results"
 STUDY = t.RUNS_ROOT / "studies" / "lr_tune_cc25"
 MODELS = [("tcn", "TCN"), ("transformer", "TE"), ("gdn", "GDN"), ("tcnte+te", "TCNTE + TE skip"), ("gdntcnte", "GDN→TCN→TE")]
 LABEL = dict(MODELS)

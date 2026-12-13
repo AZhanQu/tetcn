@@ -5,22 +5,21 @@ Writes results/confirm_fits.csv, results/confirm_table.md, results/confirm_f1.pn
 Run: .venv/bin/python slurm/confirm_table.py
 """
 import csv
-import importlib.util
-import json
 import os
 import statistics
-from collections import defaultdict
+import sys
+from pathlib import Path
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from scipy import stats
 
-spec = importlib.util.spec_from_file_location("t", "/home/users/azq/tetcn/tetcn.py")
-t = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(t)
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import tetcn as t  # noqa: E402
 
-OUT = "/home/users/azq/tetcn/results"
+OUT = ROOT / "results"
 MODELS = [("tcn", "TCN"), ("transformer", "TE"), ("gdn", "GDN"), ("tcnte+te", "TCNTE + TE skip"), ("gdntcnte", "GDN→TCN→TE")]
 SINGLES = ["tcn", "transformer", "gdn"]
 LABEL = dict(MODELS)

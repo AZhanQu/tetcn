@@ -1,8 +1,9 @@
 """Checks of the Nov 1 model changes: chunked/fla gated delta rule vs the recurrent form, parameter formula,
 skips and LR groups of the GDN hybrids. Run: .venv/bin/python slurm/bench/test_hybrids.py [cuda]"""
 import sys
+from pathlib import Path
 import torch
-sys.path.insert(0, "/home/users/azq/tetcn")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import tetcn as T
 from fla.ops.gated_delta_rule import naive_recurrent_gated_delta_rule
 

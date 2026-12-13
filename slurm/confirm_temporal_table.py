@@ -4,14 +4,12 @@ contexts 15/30/60, each at its learning rates from lr_tune_cc25 (TCN) or lr_grid
 Writes results/confirm_temporal_fits.csv, confirm_temporal_table.md and confirm_temporal_delta.png.
 Run: .venv/bin/python slurm/confirm_temporal_table.py
 """
-import csv
 import statistics
-import sys
 
-sys.path.insert(0, "/home/users/azq/tetcn/slurm")
-import lr_grid_table as grid  # noqa: E402  (loads tetcn.py as grid.t, sets the plot style)
-import lr_tune_table as tune  # noqa: E402
-from lr_tune_table import mean, paired, plt, style  # noqa: E402
+import lr_grid_table as grid  # Loads tetcn.py as grid.t, sets the plot style.
+import lr_tune_table as tune
+from lr_grid_table import f4, write_csv
+from lr_tune_table import mean, paired, plt, style
 
 t = grid.t
 OUT = tune.OUT
@@ -96,17 +94,6 @@ def main():
     write_markdown(rows, fits)
     plot(rows)
     return rows, fits
-
-
-def write_csv(name, rows):
-    fields = list(dict.fromkeys(k for r in rows for k in r))
-    with open(f"{OUT}/{name}", "w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields)
-        writer.writeheader(); writer.writerows(rows)
-
-
-def f4(x):
-    return grid.f4(x)
 
 
 def write_markdown(rows, fits):

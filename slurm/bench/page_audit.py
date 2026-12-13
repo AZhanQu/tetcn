@@ -23,7 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNS = Path(os.environ.get("TETCN_RUNS", "/scratch/users/azq/tetcn_runs"))
-CACHE = Path(os.environ.get("PAGE_AUDIT_CACHE", "/tmp/page_audit_cache.pkl"))
+CACHE = Path(os.environ.get("PAGE_AUDIT_CACHE", RUNS / "page_audit_cache.pkl"))  # A pickle: never in a folder others can write.
 DATASETS = ["cc25", "tls_year22", "quic22"]
 MODELS = {"TCN": "tcn", "TE": "transformer", "cTE": "causal_transformer", "GDN": "gdn", "TETCN": "tetcn",
           "cTETCN": "causal_tetcn", "GDNTETCN": "gdntetcn+te+tcn", "GDNcTETCN": "causal_gdntetcn+te+tcn",
@@ -315,10 +315,6 @@ def aggregate(dataset, rows, trials, stamp):
 # ------------------------------------------------------------------ parsing helpers
 def attributes(tag):
     return dict(re.findall(r'([\w:-]+)="([^"]*)"', tag))
-
-
-def number(text):
-    return float(text)
 
 
 def parse_title(text):
@@ -741,17 +737,15 @@ def audit_tuning(path, rows, trials, done_logs, decisions_all):
     sections = {m.group(1): m.group(2) for m in re.finditer(r'<section data-dataset="(\w+)">(.*?)</section>', page, re.S)}
     same("tuning page: one section per dataset", list(sections), DATASETS)
     total_tuned = total_fits = 0
-    state, totals = {}, collections.Counter()
+    totals = collections.Counter()
     for dataset in DATASETS:
         section = sections[dataset]
         cells, counts = aggregate(dataset, rows, trials, stamp)
         done, decisions = done_logs[dataset], decisions_all[dataset]
         views = {key: expected_view(dataset, key, cell, done, decisions) for key, cell in cells.items()}
-        state[dataset] = (cells, views, stamp)
         meta = re.search(r'<p class="meta">(\d+) of (\d+) active settings tuned on the 0\.01×3ⁿ grid \(10M runs only for the settings started so far; GDN, iGDNTE and iGDNcTE on TLS-Year22 and QUIC22 are planned, and the rest is paused\)\. Fits: (\d+) finished, (\d+) running, (\d+) queued, (\d+) failed, (\d+) set aside', section)
         earlier = earlier_results(dataset, trials)
         rerun = frozenset(earlier)
-        state[dataset] = (cells, views, stamp)
         not_tuned = sum(1 for status, _ in views.values() if status in ("searching", "waiting"))
         reruns = sum(1 for key, (status, _) in views.items() if status in ("searching", "waiting") and key in rerun)
         totals["not tuned"] += not_tuned
@@ -853,16 +847,11 @@ def audit_tuning(path, rows, trials, done_logs, decisions_all):
                     if check("cards: with-XGBoost line exactly when such fits exist at the best rates", (note is not None) == (xgb["total"] > 0), f"{spot} {xgb}") and note:
                         same("cards: with-XGBoost fits done and test F1", (int(note.group(1)), int(note.group(2)), note.group(3)),
                              (xgb["done"], xgb["total"], None if xgb["partial"] is None else f"{xgb['partial']:.4f}"), spot)
-                    # With-XGBoost fits must be at the best point's rates, wherever they are.
-                    for rates, fits in cell["xgb"].items():
-                        if best is not None and status == "tuned" and rates != best:
-                            checks["runs: (note) with-XGBoost fits at rates other than the tuned best"] += 0
     summary = re.search(r"(\d+) of (\d+) active settings tuned on the 0\.01×3ⁿ grid across the three datasets \(10M runs only for the settings started so far; GDN, iGDNTE and iGDNcTE on TLS-Year22 and QUIC22 are planned, and the rest is paused\); (\d+) not tuned yet, (\d+) of them re-runs of searches that used another grid\. Fits: (\d+) finished", page)
     same("tuning page: headline settings tuned is the sum of the datasets", int(summary.group(1)), total_tuned)
     same("tuning page: headline finished fits is the sum of the datasets", int(summary.group(5)), total_fits)
     near("tuning page: headline settings not tuned yet", int(summary.group(3)), totals["not tuned"], 2)
     near("tuning page: headline re-runs not tuned yet", int(summary.group(4)), totals["reruns"], 2)
-    return state
 
 
 # ------------------------------------------------------------------ the final results page
@@ -1112,6 +1101,8 @@ def main():
     for kind, count in sorted(checks.items()):
         flag = f"  <-- {problems[kind]} DISAGREE" if problems[kind] else ""
         print(f"  {count:>7}  {kind}{flag}")
+    for line in RESCORE_FLIPS:
+        print("   note:", line)
     for kind, count in problems.items():
         print(f"\n!! {kind}: {count}")
         for example in examples[kind]:

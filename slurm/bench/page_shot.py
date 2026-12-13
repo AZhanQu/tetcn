@@ -1,12 +1,12 @@
 """Screenshots of a page fragment for review (Nov 22). Needs playwright with chromium-headless-shell, e.g.
   python3 -m venv /tmp/pw && /tmp/pw/bin/pip install playwright pillow && PLAYWRIGHT_BROWSERS_PATH=/tmp/pw_browsers /tmp/pw/bin/python -m playwright install chromium-headless-shell
   PLAYWRIGHT_BROWSERS_PATH=/tmp/pw_browsers /tmp/pw/bin/python slurm/bench/page_shot.py results/final_overview.html /tmp/shot --full --key final-overview --state '{"dataset":"tls_year22","arm":"causal","context":"15","view":"tuning"}'
-Tuning page: --key final-lr-tabs --state '{"dataset":"quic22","context":"30"}'"""
-"""Render a published-page fragment to PNG screenshots (desktop/phone, light/dark) with headless Chromium, and report
+Tuning page: --key final-lr-tabs --state '{"dataset":"quic22","context":"30"}'
+Render a published-page fragment to PNG screenshots (desktop/phone, light/dark) with headless Chromium, and report
 layout problems: horizontal overflow, console errors, elements wider than the viewport, text clipped by its box.
   python shot.py <fragment.html> <out-prefix> [--state '{"dataset":"tls_year22","context":"15"}'] [--key final-lr-tabs]
   [--click '#id' ...] [--widths 1280,400] [--themes light,dark] [--full]"""
-import argparse, json, sys
+import argparse, json
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 

@@ -7,14 +7,12 @@ Writes results/lr_wide_fits.csv, lr_wide_points.csv, lr_wide_cells.csv, lr_wide_
 Run: .venv/bin/python slurm/lr_wide_table.py
 """
 import json
-import sys
 from collections import defaultdict
 
-sys.path.insert(0, "/home/users/azq/tetcn/slurm")
-import lr_grid_table as grid  # noqa: E402  (loads tetcn.py as grid.t, sets the plot style)
-import lr_tune_table as tune  # noqa: E402
-from lr_grid_table import ci, f4, label, rates_text, safe_paired, write_csv  # noqa: E402
-from lr_tune_table import mean, plt, style  # noqa: E402
+import lr_grid_table as grid  # Loads tetcn.py as grid.t, sets the plot style.
+import lr_tune_table as tune
+from lr_grid_table import ci, f4, label, rates_text, safe_paired, write_csv
+from lr_tune_table import mean, plt, style
 
 t = grid.t
 OUT = tune.OUT

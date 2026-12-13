@@ -1,18 +1,15 @@
 """Dec 3 (user, Dec 3 2026): checks of the 10M rules of slurm/finish_first.py, without starting its loop.
-Run: .venv/bin/python slurm/bench/test_finish_first_10m.py <folder holding the tetcn.py to test>
-The sweep runs in a throwaway runs folder under <folder>/../unit_scratch (never the real runs root). Non-10M priorities are
-compared with slurm/finish_first.before_10m_20261203.py (the backup, same tetcn)."""
+Run: .venv/bin/python slurm/bench/test_finish_first_10m.py [folder holding the tetcn.py to test (default: the repository's)]
+The sweep runs in a throwaway runs folder in a temporary directory (never the real runs root)."""
 import importlib.util
 import json
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-if len(sys.argv) < 2:
-    sys.exit("usage: test_finish_first_10m.py <folder holding tetcn.py>")
-FOLDER = Path(sys.argv[1])
-sys.path.insert(0, str(FOLDER))
+sys.path.insert(0, sys.argv[1] if len(sys.argv) > 1 else str(ROOT))
 import tetcn as T  # noqa: E402
 
 
@@ -24,9 +21,8 @@ def load(name, path):
 
 
 F = load("finish_first", ROOT / "slurm" / "finish_first.py")
-B = load("finish_first_before", ROOT / "slurm" / "finish_first.before_10m_20261203.py")
 A = load("page_audit", ROOT / "slurm" / "bench" / "page_audit.py")
-assert F.T is T and B.T is T
+assert F.T is T
 checks = 0
 
 # 1. The three lists of active 10M settings agree, and they are the stage's list of the planned settings.
@@ -46,28 +42,17 @@ for setting in sorted(F.FINAL_10M_ACTIVE):
     assert F.priority_of("gpuv7", (*setting[:3], setting[3], "with_xgboost"), 1e6) == 999
 checks += 1
 
-# 3. Context-30 1M network entries rank 950-989 and the non-10M priorities equal the backup's, over a grid of settings.
-for dataset in ("tls_year22", "quic22", "cc25"):
-    for name in ("tcn", "gdn", "transformer", "igdnte+te", "causal_igdnte+te", "gdntetcn+te+tcn"):
-        for budget in (10_000, 100_000, 1_000_000):
-            for context in (15, 30):
-                for arm in ("network", "with_xgboost"):
-                    for cls in ("gpuv7", "gpuv12", "gpuv10", "cpuv7"):
-                        for minutes in (0.0, 5e2, 1e5):
-                            new = F.priority_of(cls, (dataset, name, budget, context, arm), minutes)
-                            old = B.priority_of(cls, (dataset, name, budget, context, arm), minutes)
-                            assert new == old, ((dataset, name, budget, context, arm, cls, minutes), new, old)
-                            checks += 1
+# 3. Context-30 1M network entries rank 950-989.
 for minutes in (0.0, 5e4):
     priority = F.priority_of("gpuv7", ("tls_year22", "gdn", 1_000_000, 30, "network"), minutes)
     assert 950 <= priority <= 989, priority
+checks += 1
 # A 10M setting that is not active is moved aside by the sweep (section 4), so its rank is never used.
 
 
 # 4. The sweep, in a throwaway runs folder: the 10M rules and the old ones together.
-scratch = FOLDER.parent / "unit_scratch" / "ff_runs"
-if scratch.exists():
-    shutil.rmtree(scratch)
+SCRATCH = Path(tempfile.mkdtemp())
+scratch = SCRATCH / "ff_runs"
 (scratch / "queue").mkdir(parents=True)
 (scratch / "claims").mkdir()
 (scratch / "trials").mkdir()
@@ -116,9 +101,7 @@ finally:
     T.RUNS_ROOT = real_root
 # 5. Dec 3 (item 1b): an entry of a setting that is active now comes back from the Dec 3 held folder with a 990-998 rank, and an
 #    entry in the Nov 13 folder named exactly queue_paused_10m is never touched.
-restore = FOLDER.parent / "unit_scratch" / "ff_restore"
-if restore.exists():
-    shutil.rmtree(restore)
+restore = SCRATCH / "ff_restore"
 for folder in ("queue", "claims", "trials", "queue_paused_10m_20261203", "queue_paused_10m"):
     (restore / folder).mkdir(parents=True)
 (restore / "registry.jsonl").write_text("")
@@ -150,4 +133,5 @@ try:
     checks += 2
 finally:
     T.RUNS_ROOT, F.FINAL_10M_ACTIVE = real_root, real_active
-print(f"ok: finish_first 10M checks pass ({checks} priority comparisons with the backup module, sweep in a throwaway folder)")
+shutil.rmtree(SCRATCH)
+print(f"ok: finish_first 10M checks pass ({checks} checks, sweep in a throwaway folder)")

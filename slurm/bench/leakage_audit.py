@@ -21,10 +21,12 @@ report = {"dataset": dataset, "windows": int(len(y)), "splits": []}
 
 
 def row_hashes(X, steps, chunk=2_000_000):
-    """64-bit polynomial hash of each window's first `steps` steps (exact float16 bits)."""
+    """64-bit polynomial hash of the `steps` steps of each window a model reads (exact bits): the first ones, or the
+    last ones on an anchored dataset, whose context ends at the anchor (AnchoredSource.gather)."""
+    window = slice(-steps, None) if anchored else slice(steps)
     out = np.empty(len(X), dtype=np.uint64)
     for start in range(0, len(X), chunk):
-        block = np.ascontiguousarray(X[start:start + chunk, :steps]).view(np.uint16).reshape(min(chunk, len(X) - start), -1)
+        block = np.ascontiguousarray(X[start:start + chunk, window]).view(np.uint16).reshape(min(chunk, len(X) - start), -1)
         h = np.full(len(block), 1469598103934665603, dtype=np.uint64)
         for column in range(block.shape[1]):
             h = (h ^ block[:, column].astype(np.uint64)) * np.uint64(1099511628211)
@@ -51,8 +53,6 @@ for index in T.FINAL_SPLITS:
     entry["scaler_fit"] = [scaler.get("fit_partition"), stack_scaler.get("fit_partition")]
     if anchored:
         for steps in (15, 30):
-            owner = {}
-            shared = 0
             rows = {}
             for name, idx in part.items():
                 r = (end_row[idx][:, None] + np.arange(-steps + 1, 1)[None, :])

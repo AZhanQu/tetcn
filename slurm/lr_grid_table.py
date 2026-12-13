@@ -9,12 +9,10 @@ Run: .venv/bin/python slurm/lr_grid_table.py
 """
 import csv
 import json
-import sys
 from collections import defaultdict
 
-sys.path.insert(0, "/home/users/azq/tetcn/slurm")
-import lr_tune_table as tune  # noqa: E402  (loads tetcn.py as tune.t, sets the plot style)
-from lr_tune_table import mean, metrics, multiplier, paired, plt, style  # noqa: E402
+import lr_tune_table as tune  # Loads tetcn.py as tune.t, sets the plot style.
+from lr_tune_table import mean, metrics, multiplier, paired, plt, style
 
 t = tune.t
 OUT = tune.OUT

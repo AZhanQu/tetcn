@@ -3,7 +3,6 @@ progress, a result table per dataset and context (best rate by validation F1, la
 uniform, early and mean per-step F1) and the per-step test F1 curves. Writes results/step_weights.html; the live
 learning-rate loop calls write() each round. Run on its own: .venv/bin/python slurm/step_weights_page.py"""
 import html
-import json
 import math
 import statistics
 import sys
@@ -82,19 +81,17 @@ def summarise(schemes):
             done = {run: m for run, (s, m) in runs.items() if s == "ok" and m["val"] is not None}
             if len(done) == len(runs) >= 6:
                 complete[step], rate_of[step] = done, point["rates"]
-        rates = points
         progress = sum(1 for p in points.values() for s, _ in p["runs"].values() if s not in ("queued", "running", "set aside"))
         total = sum(len(p["runs"]) for p in points.values())
-        entry = {"done": progress, "total": total, "rates": len(rates), "complete_rates": len(complete)}
+        entry = {"done": progress, "total": total, "rates": len(points), "complete_rates": len(complete)}
         if complete:
             best = max(complete, key=lambda r: statistics.fmean(m["val"] for m in complete[r].values()))
             runs = complete[best]
             tests = [m["test"] for m in runs.values()]
             curves = [m["curve"] for m in runs.values() if m["curve"]]
             curve = [statistics.fmean(c[i] for c in curves) for i in range(min(len(c) for c in curves))] if curves else None
-            entry.update(rate=rates_text(rate_of[best]), step=best, val=statistics.fmean(m["val"] for m in runs.values()), test=statistics.fmean(tests),
-                         sd=statistics.stdev(tests), runs=runs, curve=curve, all_rates_done=len(complete) == len(rates),
-                         val_by_rate={r: statistics.fmean(m["val"] for m in d.values()) for r, d in complete.items()})
+            entry.update(rate=rates_text(rate_of[best]), val=statistics.fmean(m["val"] for m in runs.values()), test=statistics.fmean(tests),
+                         sd=statistics.stdev(tests), runs=runs, curve=curve, all_rates_done=len(complete) == len(points))
             if curve:
                 third = max(1, len(curve) // 3)
                 entry.update(early=statistics.fmean(curve[:third]), mean_curve=statistics.fmean(curve))

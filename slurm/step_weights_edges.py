@@ -3,7 +3,6 @@ has all its fits, if the best point by mean validation F1 is the lowest or highe
 point one factor of 3 further out (hybrids: only the Transformer part moves; GDN and TCN stay fixed), with the same fits
 (15 for the causal TE, 6 for the hybrids). Repeats until the best point has a tried rate on both sides.
 Run on a login node: setsid nohup .venv/bin/python slurm/step_weights_edges.py --loop 300 >> logs/step_weights_edges.log 2>&1 &"""
-import json
 import sys
 import time
 from pathlib import Path
@@ -13,7 +12,6 @@ import tetcn as T
 
 STUDY = "stepweights_causal10k"
 BUDGET, BAND = 10_000, (50, 69)
-HELD_CONTEXTS = set()  # User: context 15 first; context 30 from Nov 20, 2 AM PST (QUIC22, then TLS-Year22).
 HELD_DATASETS = {"cc25"}  # User, 11:55 PM PST: CC25 keeps the results it has; no more CC25 points.
 # User, Nov 20 (11:30 PM PST): "see if TE and cTE have the same rates" on TLS-Year22 and QUIC22: uniform cTE runs first
 # on every CPU (priority 1), its edge points too.
@@ -30,7 +28,7 @@ def sweep(study):
     cells, seen = {}, set()
     for row in T.read_jsonl(path):
         tags = row["tags"]
-        if row["id"] in seen or tags["context"] in HELD_CONTEXTS:
+        if row["id"] in seen:
             continue
         seen.add(row["id"])
         spec = T.read_json(T.trial_dir(row["id"]) / "spec.json")
