@@ -4,7 +4,7 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=64G
 #SBATCH --time=03:00:00
-#SBATCH --output=/home/users/azq/tetcn/logs/time_block_drops_%j.out
-source /home/users/azq/tetcn/slurm/env.sh
-cd /home/users/azq/tetcn
+#SBATCH --output=logs/time_block_drops_%j.out
+source "${TETCN_HOME:-$SLURM_SUBMIT_DIR}/slurm/env.sh"
+cd "$TETCN_HOME"
 $PY slurm/bench/time_block_drops.py "$DATASET"

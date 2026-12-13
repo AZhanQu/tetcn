@@ -130,7 +130,8 @@ def collect(dataset):
     if (study / "decisions.jsonl").exists():
         decisions = {tuple(d["cell"]): d for d in map(json.loads, open(study / "decisions.jsonl"))}
     # Re-grid (user, Nov 22): settings whose earlier search used a rate off 0.01 x 3^n were archived and are re-run on the
-    # grid (slurm/final_regrid.py). offgrid_results.json lists them, with the earlier result of those that were tuned.
+    # grid (slurm/final_regrid.py, kept in tag baseline-live). offgrid_results.json lists them, with the earlier result of
+    # those that were tuned.
     regrid = {}
     if (study / "offgrid_results.json").exists():
         regrid = {tuple(e["cell"]): e for e in json.loads((study / "offgrid_results.json").read_text())}
@@ -238,7 +239,7 @@ def now_text(cell):
 def chip_text(cell):
     """The status label of a setting's card (and of the overview's tuning box)."""
     if cell["status"] == "tuned":
-        return tuned_text(cell)
+        return "tuned"
     if cell["status"] == "searching":
         if cell.get("phase") == "component":
             running = any(f[0] == "running" for f in cell["points"][cell["component"]]["fits"])
@@ -376,8 +377,7 @@ def chart(cell, group, groups, name=None):
         if i % step == 0:
             out.append(f'<text class="tick" x="{sx(rate):.1f}" y="{base + 15}" text-anchor="middle">{rate_power(rate)}</text>')
     out.append(f'<text class="label" x="{(left + W - right) / 2:.1f}" y="{H - 4}" text-anchor="middle">{html.escape(PART_NAMES[group])}: n in {rate_parts(rates[0])[0]:g}×3ⁿ</text>')
-    for p in off_axis.values():
-        e_off = next(k for k, v in off_axis.items() if v is p)
+    for e_off, p in off_axis.items():
         out.append(f'<g class="hit"><circle class="off" cx="{sx(p["rates"][group]):.1f}" cy="{sy(p["mean"]):.1f}" r="2.5"/>'
                    f'<circle cx="{sx(p["rates"][group]):.1f}" cy="{sy(p["mean"]):.1f}" r="7" fill="transparent">'
                    f'<title>{point_title(cell, e_off, p)}</title></circle></g>')
@@ -418,12 +418,12 @@ def card(key, cell):
         return ""  # Review, Nov 22: an empty paused card (every 10M one) is left out; the progress grid shows it as paused.
     if cell["status"] == "waiting":
         body = '<p class="empty">Not started yet: its first fits are not queued.</p>'
-        chip = '<span class="chip wait">paused</span>' if cell["status"] == "paused" else '<span class="chip wait">waiting</span>'
+        chip = '<span class="chip wait">waiting</span>'
     else:
         body = '<div class="charts">' + "".join(chart(cell, group, groups, name) for group in in_name_order(groups)) + "</div>"
         deferred = cell["status"] == "tuned" and (cell["decision"] or {}).get("deferred")
         chip = ('<span class="chip tuned">tuned, finer search left for later</span>' if deferred
-                else f'<span class="chip tuned">{tuned_text(cell)}</span>' if cell["status"] == "tuned"
+                else '<span class="chip tuned">tuned</span>' if cell["status"] == "tuned"
                 else f'<span class="chip wait">paused, {len(cell["points"])} points</span>' if cell["status"] == "paused"
                 else f'<span class="chip search">{chip_text(cell)}</span>')
     note = ""
@@ -463,18 +463,13 @@ def card(key, cell):
     return f'<article class="card"><h4>{BUDGET_NAMES[budget]} {chip}</h4>{body}{note}</article>'
 
 
-def tuned_text(cell):
-    return "tuned"  # User, Nov 20: just "tuned"; the card notes say which CC25 rule applied.
-
-
 def progress_cell(cell):
     decision = cell["decision"] or {}
     if cell["status"] == "tuned":
-        marks = ""
         best = cell["points"][cell["best"]]
         how = ("; component rates" if cell["search_best"] is not None else "") + ("; stopped on a 1 SD plateau" if decision.get("rule") == "plateau_1sd" else "")
         title = f"tuned{how}: validation F1 {best['mean']:.4f}" + (f", test F1 {best['test']:.4f}" if best["test"] is not None else "")
-        return f'<td title="{html.escape(title)}"><span class="chip tuned">✓{marks}</span></td>'
+        return f'<td title="{html.escape(title)}"><span class="chip tuned">✓</span></td>'
     if cell["status"] == "searching":
         running = cell["running_points"]
         text = {"component": "search done", "plateau": "plateau"}.get(
@@ -498,8 +493,6 @@ def progress(data):
     sub = "".join(f'<th class="{"ctxh" if i == 0 else ""}">{BUDGET_NAMES[b]}</th>' for c in T.FINAL_CONTEXTS for i, b in enumerate(T.FINAL_BUDGETS))
     rows = []
     for name in ORDER:
-        if name not in T.FINAL_MODELS:
-            continue
         tds = "".join(progress_cell(data["cells"][(name, budget, context)]) for context in T.FINAL_CONTEXTS for budget in T.FINAL_BUDGETS)
         rows.append(f'<tr><th scope="row">{key(name)}{MODEL_NAMES[name]}</th>{tds}</tr>')
     done = sum(1 for c in data["cells"].values() if c["status"] == "tuned")
