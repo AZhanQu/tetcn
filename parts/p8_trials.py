@@ -3,12 +3,16 @@
 # --------------------------------------------------------------------------- trials, queue and workers
 #
 # RUNS_ROOT/
-#   trials/<id[:2]>/<id>/   spec.json, result.json, log.txt, history.csv, checkpoint.pt, predictions.npz
-#   queue/<priority>_<id>.json      pending trials (priority: lower runs first)
+#   trials/<id[:2]>/<id>/   spec.json, result.json, log.txt, history.csv, checkpoint.pt, predictions.npz;
+#                           queued (marker: has a queue entry), result.oom.<n>.json / result.gpulost.<n>.json (kept retries)
+#   queue/<priority>_<device class>_<id>.json   pending trials (priority: lower runs first)
 #   claims/<id>                     held by the worker running it (heartbeat = mtime)
 #   registry.jsonl                  one line per finished trial (all studies)
 #   studies/<study>/trials.jsonl    which trials a study asked for, with its tags
 #   workers/<host>_<pid>.json       worker status
+#   drain                           code hashes (or "all") whose workers finish and exit
+#   gpu_roles/next_small*           hands the 10K/100K role to the next GPU worker
+#   gpu_reservations/               memory reserved by starting 10M fits
 # A trial's id is the SHA-256 of its spec (without tags), so a fit requested by two
 # studies runs once and both read the same record.
 
@@ -376,12 +380,6 @@ def _reserved_gb(folder, gpu, own_pid, now):
     return total
 
 
-def _atomic_write(path, record):
-    temporary = path.with_name(path.name + f".tmp{os.getpid()}")
-    temporary.write_text(json.dumps(record), encoding="utf-8")
-    os.replace(temporary, path)
-
-
 def _reserve_gpu(identifier):
     """F2: for a 10M fit, reserve its estimated GB on this GPU, then recheck free memory with the other reservations counted.
     Returns None (no reservation: not a 10M fit, or any error), the reservation's path (the fit runs; release it when it
@@ -401,7 +399,7 @@ def _reserve_gpu(identifier):
         gpu = f"{os.environ.get('SLURM_JOB_ID') or socket.gethostname()}:{torch.cuda.current_device()}"
         now = time.time()
         own = folder / f"{gpu.replace(':', '_')}_{os.getpid()}_{identifier}.json"
-        _atomic_write(own, {"gpu": gpu, "gb": round(need, 3), "time": now, "pid": os.getpid(), "id": identifier})
+        write_json(own, {"gpu": gpu, "gb": round(need, 3), "time": now, "pid": os.getpid(), "id": identifier}, indent=None)
         free = torch.cuda.mem_get_info()[0] / 2 ** 30
         if _fits_with_reservations(need, free, _reserved_gb(folder, gpu, os.getpid(), now)):
             return own
@@ -429,12 +427,12 @@ def _cpu_hours(identifier):
         return 0.0
 
 
-def _gpu_workers_waiting(fresh_seconds=120):
+def _gpu_workers_waiting():
     """True when some GPU worker reported itself idle in the last couple of minutes."""
     now = time.time()
     for entry in os.scandir(RUNS_ROOT / "workers"):
         try:
-            if now - entry.stat().st_mtime > fresh_seconds:
+            if now - entry.stat().st_mtime > 120:
                 continue
             status = read_json(Path(entry.path))
         except (OSError, ValueError):
@@ -459,9 +457,10 @@ def worker_loop(kind, threads, idle_exit_minutes=30, deadline_hours=46.0):
     # v10 (Nov 20): the softsign step weighting (the causal models' scheme).
     # v11 (Nov 25): the interleaved GDN hybrids (variant "igdnte"); workers started before that code ignore them.
     # v12 (Nov 25, ~6:30 PM PST): the interleaved models' second design (ModelConfig.attnres_final); older workers ignore them.
-    accepted = {"gpu": ("gpuv13", "gpuv12", "gpuv11", "gpuv10", "gpuv9", "gpuv8", "gpuv7", "gpuv6", "gpuv5", "gpuv4", "gpu", "any", "gpuv2", "anyv2", "gpuv3", "anyv3", "gpuonly"),
-                "cpu": ("cpuv13", "cpuv12", "cpuv11", "cpuv10", "cpuv9", "cpuv8", "cpuv7", "cpuv6", "cpuv5", "cpuv4", "cpu", "cpuv2", "any", "anyv2", "anyv3", "gpu", "gpuv2", "gpuv3")}[kind]
-    preferred = {"gpu": ("gpuv13", "gpuv12", "gpuv11", "gpuv10", "gpuv9", "gpuv8", "gpuv7", "gpuv6", "gpuv5", "gpuv4", "gpuonly", "gpu", "gpuv2", "gpuv3"), "cpu": ("cpuv13", "cpuv12", "cpuv11", "cpuv10", "cpuv9", "cpuv8", "cpuv7", "cpuv6", "cpuv5", "cpuv4", "cpu", "cpuv2", "any", "anyv2", "anyv3")}[kind]
+    versions = [f"v{n}" for n in range(4, 14)]
+    preferred = {"gpu": ["gpu" + v for v in versions] + ["gpuonly", "gpu", "gpuv2", "gpuv3"],
+                 "cpu": ["cpu" + v for v in versions] + ["cpu", "cpuv2", "any", "anyv2", "anyv3"]}[kind]
+    accepted = preferred + {"gpu": ["any", "anyv2", "anyv3"], "cpu": ["gpu", "gpuv2", "gpuv3"]}[kind]
     if kind == "gpu" and os.environ.get("TETCN_GPU_SOLO"):
         # A GPU job reserved for fits that need most of a GPU (class "gpuhuge"); no other worker takes them.
         accepted = preferred = ("gpuhuge",)
@@ -473,6 +472,7 @@ def worker_loop(kind, threads, idle_exit_minutes=30, deadline_hours=46.0):
         status_kind = "gpudedicated"
     queue = RUNS_ROOT / "queue"
     queue.mkdir(parents=True, exist_ok=True)
+    (RUNS_ROOT / "workers").mkdir(parents=True, exist_ok=True)  # A CPU worker scans it before any status file is written.
     # User, Nov 20: the next GPU worker to start runs the 10K/100K fits (queue class "gpusmall", in the order of work,
     # cheapest first) for as long as any are queued, then ordinary GPU work. One worker takes the role by renaming
     # a marker <runs>/gpu_roles/next_small* (create one per worker process to hand the role on again).
@@ -585,13 +585,6 @@ def worker_loop(kind, threads, idle_exit_minutes=30, deadline_hours=46.0):
             break
         time.sleep(20)
     write_json(status_path, {"state": "exited", "at": utc_now(), "done": done, "kind": status_kind})
-
-
-def _peek(path):
-    try:
-        return path.read_text(encoding="utf-8")
-    except (FileNotFoundError, OSError):
-        return ""
 
 
 _KNOWN = {}  # study -> (trials.jsonl size, its (id, tags) pairs), see ensure.

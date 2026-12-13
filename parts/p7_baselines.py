@@ -82,9 +82,7 @@ def run_stack(spec, out_dir, threads, log):
     n = len(split.class_names)
     config = {**XGB_STACK, "num_class": n, "random_state": int(spec["seed"]), "n_jobs": threads}
     combiner = XGBClassifier(**config)
-    weights = {k: evaluation_capture_balanced_weights(split.groups[v], y_all[v]) for k, v in index.items()}
-    weights["meta"] = capture_balanced_weights(split.groups[index["meta"]], y_all[index["meta"]])
-    weights["val"] = capture_balanced_weights(split.groups[index["val"]], y_all[index["val"]])
+    weights = {k: capture_balanced_weights(split.groups[index[k]], y_all[index[k]]) for k in ("meta", "val")}
     started = time.perf_counter()
     combiner.fit(probabilities["meta"].reshape(len(index["meta"]), -1), y_all[index["meta"]], sample_weight=weights["meta"],
                  eval_set=[(probabilities["val"].reshape(len(index["val"]), -1), y_all[index["val"]])],

@@ -133,11 +133,11 @@ def final_evaluation_sample(labels):
     return (inner if first is None else first[inner]), inner
 
 
-def predict_probabilities(model, feeder, batch_size=None, positions=None):
+def predict_probabilities(model, feeder):
     torch = feeder.torch
     windows = 2048 if feeder.device.type == "cuda" else 8192  # Small peaks on a shared GPU.
-    batch_size = batch_size or max(256, windows * 30 // max(feeder.source.steps, 1))
-    positions = np.arange(len(feeder)) if positions is None else np.asarray(positions)
+    batch_size = max(256, windows * 30 // max(feeder.source.steps, 1))
+    positions = np.arange(len(feeder))
     model.eval()
     outputs = []
     with torch.inference_mode():
