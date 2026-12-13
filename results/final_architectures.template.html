@@ -1,0 +1,403 @@
+<title>TETCN Final Architectures</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+/* Layout: a short legend, then one band per model with its four budget diagrams in a row (wrapping on phones). */
+:root {
+  --bg: #f6f8fa; --surface: #ffffff; --fg: #18212b; --muted: #5b6875; --line: #d3dae1;
+  --tcn: #1d4ed8; --tcn-bg: #dde8fe; --te: #c81e1e; --te-bg: #fde3e3; --gdn: #a16207; --gdn-bg: #fdf1c4;
+  --ar: #0f766e; --ar-bg: #d5f0ec; --xgb: #1d6b2f; --xgb-bg: #dcf1df;
+  --m1: #1d4ed8; --m2: #c81e1e; --m3: #b88600; --m4: #7c3aed; --m5: #1f2328; --m6: #0d9488;
+  --display: "Space Grotesk", "Segoe UI", system-ui, sans-serif; --body: Inter, "Segoe UI", system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #10161c; --surface: #18212b; --fg: #e6ecf1; --muted: #9aa7b4; --line: #334150;
+  --tcn: #60a5fa; --tcn-bg: #15294a; --te: #f87171; --te-bg: #4a1c1c; --gdn: #facc15; --gdn-bg: #3d3208;
+  --ar: #5eead4; --ar-bg: #0f3a36; --xgb: #86efac; --xgb-bg: #173a20;
+  --m1: #60a5fa; --m2: #f87171; --m3: #facc15; --m4: #b39dfa; --m5: #e5e7eb; --m6: #2dd4bf; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #10161c; --surface: #18212b; --fg: #e6ecf1; --muted: #9aa7b4; --line: #334150;
+  --tcn: #60a5fa; --tcn-bg: #15294a; --te: #f87171; --te-bg: #4a1c1c; --gdn: #facc15; --gdn-bg: #3d3208;
+  --ar: #5eead4; --ar-bg: #0f3a36; --xgb: #86efac; --xgb-bg: #173a20;
+  --m1: #60a5fa; --m2: #f87171; --m3: #facc15; --m4: #b39dfa; --m5: #e5e7eb; --m6: #2dd4bf; color-scheme: dark }
+body { background: var(--bg); color: var(--fg); font-family: var(--body); font-size: 15px; line-height: 1.5; }
+.wrap { max-width: 1180px; margin: 0 auto; padding-block: 28px 56px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: flex; flex-direction: column; gap: 24px; }
+h1 { font-family: var(--display); font-size: 1.9rem; font-weight: 600; margin: 0; text-wrap: balance; }
+h2 { font-family: var(--display); font-size: 1.25rem; font-weight: 600; margin: 0; }
+p { margin: 0; max-width: 68ch; }
+.causaldiff { margin-top: 22px; display: flex; flex-direction: column; gap: 10px; }
+.causaldiff h2 { margin: 0; }
+.causaldiff .tablewrap { overflow-x: auto; }
+.causaldiff table { border-collapse: collapse; font-size: 0.86rem; min-width: 560px; width: 100%; }
+.causaldiff th, .causaldiff td { text-align: left; vertical-align: top; padding: 7px 14px 7px 0; border-bottom: 1px solid var(--line); white-space: normal; }
+.causaldiff thead th { color: var(--muted); font-weight: 500; }
+.causaldiff tbody th { font-weight: 600; white-space: nowrap; }
+.lede { color: var(--muted); }
+.rules { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 12px 28px; margin: 0; padding: 0; list-style: none; }
+.rules li { min-width: 0; border-top: 1px solid var(--line); padding-top: 8px; font-size: 0.9rem; }
+.rules b { display: block; font-weight: 600; }
+.controls { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center;
+  position: sticky; top: env(safe-area-inset-top, 0px); z-index: 20; background: var(--bg);
+  padding-block: 10px; border-bottom: 1px solid var(--line); }
+body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 21; background: var(--bg); }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--surface); }
+.seg button { font: inherit; font-size: 0.875rem; padding: 6px 12px; border: 0; background: transparent; color: var(--fg); cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--line); }
+.seg button[aria-pressed="true"] { background: var(--fg); color: var(--bg); }
+.seg button:focus-visible { outline: 2px solid var(--te); outline-offset: -2px; }
+.label { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-right: 8px; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 0.85rem; color: var(--muted); }
+.key { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 14px; height: 14px; border-radius: 3px; border: 1.5px solid; }
+.model { display: flex; flex-direction: column; gap: 10px; border-top: 1px solid var(--line); padding-top: 18px; }
+.model .chain { color: var(--muted); font-size: 0.9rem; }
+.group { font-family: var(--display); font-size: 0.8rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em;
+  color: var(--muted); margin: 8px 0 -14px; }
+.row { display: grid; grid-template-columns: repeat(auto-fill, minmax(236px, 1fr)); gap: 14px; }
+figure { margin: 0; min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px;
+  display: flex; flex-direction: column; gap: 8px; }
+figure h3 { font-family: var(--display); font-size: 1rem; font-weight: 600; margin: 0; display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+figure h3 span { font-family: var(--body); font-size: 0.78rem; font-weight: 400; color: var(--muted); font-variant-numeric: tabular-nums; }
+svg { display: block; width: 100%; max-width: 250px; height: auto; margin: 0 auto; color: var(--fg); }
+figcaption { font-size: 0.8rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+figcaption b { color: var(--fg); font-weight: 600; }
+svg text { font-family: var(--body); fill: currentColor; }
+svg .sub { fill: var(--muted); }
+svg .plain { fill: var(--surface); stroke: var(--muted); }
+svg .tcn { fill: var(--tcn-bg); stroke: var(--tcn); } svg .te { fill: var(--te-bg); stroke: var(--te); }
+svg .gdn { fill: var(--gdn-bg); stroke: var(--gdn); } svg .xgb { fill: var(--xgb-bg); stroke: var(--xgb); }
+svg .ar { fill: var(--ar-bg); stroke: var(--ar); } svg .artext { fill: var(--ar); }
+svg .frame { fill: none; stroke: var(--muted); stroke-dasharray: 4 3; }
+svg .wire { fill: none; stroke: currentColor; } svg .head { fill: currentColor; stroke: none; }
+svg .cell { fill: var(--surface); stroke: var(--muted); }
+.sw.tcn { background: var(--tcn-bg); border-color: var(--tcn); } .sw.te { background: var(--te-bg); border-color: var(--te); }
+.sw.gdn { background: var(--gdn-bg); border-color: var(--gdn); } .sw.ar { background: var(--ar-bg); border-color: var(--ar); }
+.sw.xgb { background: var(--xgb-bg); border-color: var(--xgb); }
+.sw.dashed { border-style: dashed; }
+svg .dashed { stroke-dasharray: 5 3; }
+.msw { width: 30px; height: 10px; display: inline-block; vertical-align: middle; margin-right: 8px; }
+/* Proposed (Nov 25): GDN hybrid with the recurrent layers spaced out, after Kimi K3. Design only. The layer ribbons
+   compare one repeat cell by cell; taps are the wires that carry Transformer outputs into the attention residual. */
+a { color: inherit; text-underline-offset: 2px; }
+svg.wide { max-width: 270px; }
+svg .tap { fill: none; stroke: var(--ar); } svg .taphead { fill: var(--ar); stroke: none; }
+.proposed { display: flex; flex-direction: column; gap: 16px; border-top: 2px solid var(--fg); padding-top: 22px; margin-top: 12px; scroll-margin-top: 72px; }
+.proposed h2 { text-wrap: balance; }
+.badge { display: inline-block; font-family: var(--body); font-size: 0.7rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em;
+  padding: 2px 8px; border: 1px solid var(--muted); border-radius: 999px; color: var(--muted); vertical-align: middle; white-space: nowrap; }
+.ribbons { display: flex; flex-direction: column; gap: 14px; max-width: 470px; }
+.ribbon { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.ribbon .rt { font-size: 0.9rem; } .ribbon .rt b { font-weight: 600; }
+.ribbon .rn { font-size: 0.8rem; color: var(--muted); }
+.cells { display: flex; gap: 2px; }
+.lc { flex: 0 1 24px; min-width: 0; height: 24px; border: 1.5px solid; border-radius: 3px; display: grid; place-items: center;
+  font-size: 0.66rem; font-weight: 600; color: var(--fg); }
+.lc.gdn { background: var(--gdn-bg); border-color: var(--gdn); } .lc.te { background: var(--te-bg); border-color: var(--te); }
+.lc.ar { background: var(--ar-bg); border-color: var(--ar); } .lc.tcn { background: var(--tcn-bg); border-color: var(--tcn); }
+.lc.none { visibility: hidden; }
+#proposed-models { display: flex; flex-direction: column; gap: 28px; }
+</style>
+
+<div class="wrap">
+  <header style="display:flex;flex-direction:column;gap:10px">
+    <h1>TETCN final architectures</h1>
+    <p class="lede">Every model of the final Pareto experiments at each parameter budget: the three base models and two hybrids, their causal versions (a causal Transformer, causal TETCN and causal GDN→TE→TCN), at four budgets from 10K to 10M parameters. Contexts 15 and 30 use the same architectures.</p>
+    <p class="lede"><span class="badge">Redesigned, Nov 25 evening</span> iGDNTE and its causal twin iGDNcTE, the GDN hybrids with the recurrent layers spaced out and no TCN stage, now alternate one GDN layer and one Transformer layer, with one attention residual at the end over every layer. They are the last two models under Hybrids. The version with a TCN stage is still only a design, <a href="#proposed">drawn at the end of this page</a>.</p>
+  </header>
+
+  <ul class="rules">
+    <li><b>Depth by repetition</b>The whole stage chain repeats 1, 2, 5, 10 times at 10K, 100K, 1M, 10M. Each repeat has its own weights.</li>
+    <li><b>One shared width</b>All stages of a model use one width, solved so the parameter count lands on the budget.</li>
+    <li><b>Interleaved GDN hybrid (iGDNTE)</b>Redesigned the evening of Nov 25: 1 GDN layer then 1 Transformer layer (skip around it), repeated 2, 3 and 9 times at 10K, 100K and 1M, then one attention residual over the projected input and every layer&rsquo;s output; no TCN stage. Feed-forward near 2&times; the width keeps the width close to TE&rsquo;s and GDN&rsquo;s; the extra pairs take the rest of the budget. The first design (3 GDN layers then 1 Transformer layer, three times per repeat) is archived; it is the layout still drawn for the proposed iGDNTETCN at the end.</li>
+    <li><b>3 GDN layers per TE layer</b>In the GDN hybrid a repeat holds 9 GDN layers, 3 Transformer layers and 4 TCN blocks, with skips around the Transformer and TCN stages.</li>
+    <li><b>3 attention layers, 1 attention residual</b>Every Transformer stage is 3 attention layers followed by one attention residual: the state becomes a learned softmax mix of the projected input and the states after each earlier group of 3.</li>
+    <li><b>Size encoding</b>Packet size (CC25: flow bytes and bytes per packet) also enters as sin and cos of its value at 4 frequencies, in every model except the base TCN.</li>
+    <li><b>Causal versions</b>Added Nov 20: cTE, cTETCN and GDNcTETCN, the Transformer models made causal so they can classify a flow packet by packet. Same layers and parameter counts; what differs is set out in &ldquo;Causal and non-causal Transformer&rdquo; below.</li>
+    <li><b>With XGBoost</b>A smaller network (75% of the budget) feeds its pooled vector (causal models: the last step's state) plus the raw inputs to XGBoost, whose tree nodes take the other 25%. Not run at 10K on TLS and QUIC: one boosting round there is already 1,575 to 2,700 tree nodes.</li>
+  </ul>
+  <section class="causaldiff" aria-labelledby="causaldiff-h">
+    <h2 id="causaldiff-h">Causal and non-causal Transformer</h2>
+    <p class="lede">The causal models differ from TE, TETCN and GDNTETCN only in how the Transformer sees the sequence and in how the model is read out and trained. Layers, widths and parameter counts are the same.</p>
+    <div class="tablewrap"><table>
+      <thead><tr><th></th><th>Non-causal: TE, TETCN, GDNTETCN</th><th>Causal: cTE, cTETCN, GDNcTETCN</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Attention</th><td>Every step attends to every step of the window.</td><td>Causal mask: step t attends to steps 1 to t only.</td></tr>
+        <tr><th scope="row">Position</th><td>Sinusoidal positional encoding added before the Transformer layers.</td><td>None (NoPE): order comes from the mask, and from the GDN and TCN stages.</td></tr>
+        <tr><th scope="row">Readout</th><td>Mean of the final hidden states over all steps, then the classifier.</td><td>The classifier at every step; the window&rsquo;s answer is the last step&rsquo;s prediction.</td></tr>
+        <tr><th scope="row">Loss</th><td>One cross-entropy per window.</td><td>Cross-entropy at every step against the window&rsquo;s label, weighted by a softsign of the step&rsquo;s position: u = t/L, x = 2u &minus; 1, w = x/(1 + |x|) + &frac12; (0 to 1 over the window), normalised over the window, so later steps count more.</td></tr>
+        <tr><th scope="row">Reported</th><td>Test F1 of the window&rsquo;s answer.</td><td>The same, plus test F1 after every step: AUC (mean over the steps) and the first, middle and last thirds.</td></tr>
+        <tr><th scope="row">Learning rate</th><td>Tuned per setting.</td><td>Tuned per setting, starting at the same-size TE&rsquo;s best.</td></tr>
+      </tbody>
+    </table></div>
+    <ul class="rules">
+      <li><b>The same in both</b>3 attention layers per Transformer stage, then one attention residual; width, heads, feed-forward size and dropout; the packet-size sin and cos features; the input projection; one linear classifier; the parameter budgets. The mask and the sinusoidal encoding have no weights, so the parameter counts are identical.</li>
+      <li><b>Attention residual</b>It mixes a step&rsquo;s states across depth, never across steps, so it stays causal unchanged.</li>
+      <li><b>Hybrids</b>cTETCN and GDNcTETCN change only the Transformer stage (mask, no positions) and use the per-step readout and loss. The GDN and TCN stages and the skips work step by step already, so the whole chain can run one packet at a time.</li>
+      <li><b>Padding (TLS, QUIC)</b>Flows shorter than the context are zero-padded at the end, and neither model masks padding in attention. The non-causal mean includes the padded steps; the causal model&rsquo;s last step comes after the flow ended and has seen every real packet. In training those steps keep the flow&rsquo;s label and carry softsign&rsquo;s full weight.</li>
+    </ul>
+  </section>
+
+
+  <div class="controls">
+    <div><span class="label">Dataset</span><span class="seg" id="seg-dataset"></span></div>
+    <div><span class="label">Arm</span><span class="seg" id="seg-arm"></span></div>
+  </div>
+  <p class="lede" id="note" hidden>No with-XGBoost arm at 10K on this dataset: a single boosting round (one tree per class) would use most or all of the 2,500-node share.</p>
+  <div class="legend">
+    <span class="key"><span class="sw tcn"></span>TCN stage</span>
+    <span class="key"><span class="sw te"></span>Transformer stage</span>
+    <span class="key"><span class="sw te dashed"></span>causal Transformer stage</span>
+    <span class="key"><span class="sw gdn"></span>Gated DeltaNet stage</span>
+    <span class="key"><span class="sw ar"></span>attention residual</span>
+    <span class="key"><span class="sw xgb"></span>XGBoost</span>
+    <span class="key">dashed frame = one repeat</span>
+  </div>
+
+  <div id="models" style="display:flex;flex-direction:column;gap:28px"></div>
+
+  <section class="proposed" id="proposed" aria-labelledby="proposed-h">
+    <h2 id="proposed-h">The interleaved GDN hybrids: iGDNTE (in the experiments) and iGDNTETCN <span class="badge">design only, not run</span></h2>
+    <p class="lede">Drawn for review on Nov 25; nothing has been built or queued. Kimi K3 spreads its recurrent layers through the whole depth: three recurrent layers, then one full-attention layer, over and over. GDNTETCN instead runs all nine GDN layers of a repeat before its three Transformer layers. The interleaved models put the same layers in Kimi K3&rsquo;s order (i for interleaved). iGDNTE, without the TCN stage, and its causal twin iGDNcTE were added to the experiments on Nov 25 and are drawn with the other models above. iGDNTETCN, with the TCN stage, is still only a design and is drawn below.</p>
+
+    <div class="ribbons" role="img" aria-label="Layer order of one repeat. Kimi K3: three recurrent layers then one attention layer, three times. GDNTETCN now: nine GDN layers, three Transformer layers, one attention residual, four TCN blocks. Proposed: three GDN layers then one Transformer layer, three times, then one attention residual and four TCN blocks. iGDNTE now, the whole model at 100K: GDN then Transformer, three times, then one attention residual.">
+      <div class="ribbon">
+        <div class="rt"><b>Kimi K3</b>, one block of 12 layers</div>
+        <div class="cells"><span class="lc gdn">K</span><span class="lc gdn">K</span><span class="lc gdn">K</span><span class="lc te">M</span><span class="lc gdn">K</span><span class="lc gdn">K</span><span class="lc gdn">K</span><span class="lc te">M</span><span class="lc gdn">K</span><span class="lc gdn">K</span><span class="lc gdn">K</span><span class="lc te">M</span><span class="lc none"></span><span class="lc none"></span><span class="lc none"></span><span class="lc none"></span><span class="lc none"></span></div>
+        <div class="rn">K = Kimi Delta Attention, a recurrent layer built on Gated DeltaNet. M = full attention (Gated MLA). Its attention residuals work over blocks of 12 layers and feed every layer.</div>
+      </div>
+      <div class="ribbon">
+        <div class="rt"><b>GDNTETCN now</b>, one repeat</div>
+        <div class="cells"><span class="lc gdn">G</span><span class="lc gdn">G</span><span class="lc gdn">G</span><span class="lc gdn">G</span><span class="lc gdn">G</span><span class="lc gdn">G</span><span class="lc gdn">G</span><span class="lc gdn">G</span><span class="lc gdn">G</span><span class="lc te">T</span><span class="lc te">T</span><span class="lc te">T</span><span class="lc ar">A</span><span class="lc tcn">C</span><span class="lc tcn">C</span><span class="lc tcn">C</span><span class="lc tcn">C</span></div>
+        <div class="rn">G = Gated DeltaNet layer, T = Transformer layer, A = attention residual, C = TCN block.</div>
+      </div>
+      <div class="ribbon">
+        <div class="rt"><b>iGDNTETCN</b>, design only, one repeat</div>
+        <div class="cells"><span class="lc gdn">G</span><span class="lc gdn">G</span><span class="lc gdn">G</span><span class="lc te">T</span><span class="lc gdn">G</span><span class="lc gdn">G</span><span class="lc gdn">G</span><span class="lc te">T</span><span class="lc gdn">G</span><span class="lc gdn">G</span><span class="lc gdn">G</span><span class="lc te">T</span><span class="lc ar">A</span><span class="lc tcn">C</span><span class="lc tcn">C</span><span class="lc tcn">C</span><span class="lc tcn">C</span></div>
+        <div class="rn">The same 17 pieces as now, with the first 12 in Kimi K3&rsquo;s order.</div>
+      </div>
+      <div class="ribbon">
+        <div class="rt"><b>iGDNTE now</b> (redesigned Nov 25 evening), the whole model at 100K</div>
+        <div class="cells"><span class="lc gdn">G</span><span class="lc te">T</span><span class="lc gdn">G</span><span class="lc te">T</span><span class="lc gdn">G</span><span class="lc te">T</span><span class="lc ar">A</span><span class="lc none"></span><span class="lc none"></span><span class="lc none"></span><span class="lc none"></span><span class="lc none"></span><span class="lc none"></span><span class="lc none"></span><span class="lc none"></span><span class="lc none"></span><span class="lc none"></span></div>
+        <div class="rn">GDN and Transformer layers one for one (2, 3 and 9 pairs at 10K, 100K and 1M), then one attention residual over every layer. The first design, archived, was the iGDNTETCN row without its four TCN blocks.</div>
+      </div>
+    </div>
+
+    <ul class="rules">
+      <li><b>iGDNTE was redesigned</b>On the evening of Nov 25 iGDNTE and iGDNcTE moved to the one-for-one layout above, after single test fits showed the first design starved of width (width 6 at 10K on TLS). The bullets below describe the first design, which the proposed iGDNTETCN still follows; iGDNTE&rsquo;s first-design results are archived.</li>
+      <li><b>One repeat</b>3 GDN layers then 1 Transformer layer, three times; then one attention residual; then the 4 TCN blocks, which iGDNTE leaves out. The repeats stay at 1, 2, 5, 10 for 10K, 100K, 1M, 10M.</li>
+      <li><b>With the TCN: same layers, same size</b>Each repeat of iGDNTETCN still holds 9 GDN layers, 3 Transformer layers, 1 attention residual and 4 TCN blocks, at GDNTETCN&rsquo;s width, heads and feed-forward size. Every GDN group ends in its own LayerNorm, which adds 4 &times; width parameters per repeat: under 0.3% at every size.</li>
+      <li><b>Attention residual</b>One per repeat, after the third Transformer layer. It mixes the states after the three Transformer layers of its repeat, the state after the last Transformer layer of each earlier repeat, and the projected input. GDNTETCN&rsquo;s has only one such state per repeat to mix, because its three Transformer layers run back to back.</li>
+      <li><b>Without the TCN</b>iGDNTE drops the 4 TCN blocks and their skip, so the model ends on a Transformer layer and its attention residual. The TCN held a tenth to an eighth of GDNTETCN&rsquo;s parameters. At the same budget they go to a larger feed-forward size, and to a slightly larger width at 100K and 10M. Convolution then remains only inside the GDN layers, which each run a short causal convolution on their queries, keys and values.</li>
+      <li><b>Skips</b>As in GDNTETCN: around each Transformer layer, and around the TCN stage where there is one.</li>
+      <li><b>Positions and the causal twins</b>iGDNTETCN and iGDNTE keep the sinusoidal positions, added on entry to each Transformer layer. iGDNcTETCN and iGDNcTE use the causal mask, no positions and the per-step loss, like GDNcTETCN. So iGDNTETCN and iGDNcTETCN differ from GDNTETCN and GDNcTETCN only in the layer order and in what the attention residual sees.</li>
+      <li><b>Taken from Kimi K3</b>The order, 3 recurrent layers then 1 full-attention layer, and the block of 12 layers (three such groups) over which Kimi K3 organises its attention residuals. One repeat of the first iGDNTE design was one such block; iGDNTETCN adds our TCN stage after it.</li>
+      <li><b>Not taken from Kimi K3</b>Its recurrent layer forgets per channel; our Gated DeltaNet forgets per head. It applies an attention residual at the input of every layer; ours acts once per repeat. It closes with one extra full-attention layer; iGDNTE already ends on a Transformer layer, so none is added. Its attention layers use no positions, which only the causal twins copy. It has no TCN, which only iGDNTE and iGDNcTE copy.</li>
+      <li><b>Source</b><a href="https://arxiv.org/abs/2607.24653" target="_blank" rel="noopener">Kimi K3 technical report</a> (arXiv 2607.24653), sections 2.1 and 2.2, read Nov 25. The iGDNTETCN sizes below are computed from GDNTETCN&rsquo;s; the dataset and arm buttons above switch them too.</li>
+    </ul>
+
+    <div id="proposed-models"></div>
+  </section>
+</div>
+
+<script>
+const ROWS = /*DATA*/;
+const DATASETS = {cc25: "CESNET-CC25", tls_year22: "TLS-Year22", quic22: "QUIC22"};
+const ARMS = {network: "Network only", with_xgboost: "With XGBoost"};
+const BUDGET = {10000: "10K", 100000: "100K", 1000000: "1M", 10000000: "10M"};
+const STAGE = {tcn: "TCN", te: "Transformer", gdn: "GDN"};
+const NAME = {"tcn": "TCN", "transformer": "TE", "causal_transformer": "cTE", "gdn": "GDN", "tetcn": "TETCN",
+  "causal_tetcn": "cTETCN", "gdntetcn+te+tcn": "GDNTETCN", "causal_gdntetcn+te+tcn": "GDNcTETCN",
+  "igdnte+te": "iGDNTE", "causal_igdnte+te": "iGDNcTE",
+  "proposed_igdntetcn": "iGDNTETCN", "proposed_causal_igdntetcn": "iGDNcTETCN"};
+// Proposed models (Nov 25; design only, rows built in slurm/final_architectures_page.py): drawn in their own section.
+const PROPOSED = [["With the TCN stage", ["proposed_igdntetcn", "proposed_causal_igdntetcn"]]];
+// Layers (or TCN blocks) of one kind in one repeat: an interleaved unit lists a stage several times.
+const unit = (r, s) => r.stages.filter(x => x === s).length * (s === "te" ? r.te_layers : s === "gdn" ? r.gdn_layers : r.tcn_blocks);
+// Model colours (user, Nov 20): TCN blue, TE red, GDN gold, TETCN purple, GDNTETCN near-black (light grey in dark mode);
+// a causal model takes its twin's colour with a dashed line.
+const STYLE = {"tcn": ["m1", false], "transformer": ["m2", false], "causal_transformer": ["m2", true], "gdn": ["m3", false],
+  "tetcn": ["m4", false], "causal_tetcn": ["m4", true], "gdntetcn+te+tcn": ["m5", false], "causal_gdntetcn+te+tcn": ["m5", true],
+  "igdnte+te": ["m6", false], "causal_igdnte+te": ["m6", true],
+  "proposed_igdntetcn": ["muted", false], "proposed_causal_igdntetcn": ["muted", true]};
+const swatch = name => {
+  const [colour, dashed] = STYLE[name] || ["muted", false];
+  return `<svg class="msw" viewBox="0 0 30 10" aria-hidden="true"><line x1="1" y1="5" x2="29" y2="5" stroke="var(--${colour})" stroke-width="3" stroke-linecap="round"${dashed ? ' stroke-dasharray="6 4"' : ""}/></svg>`;
+};
+const GROUPS = [["Base models", ["tcn", "transformer", "causal_transformer", "gdn"]],
+  ["Hybrids", ["tetcn", "causal_tetcn", "gdntetcn+te+tcn", "causal_gdntetcn+te+tcn", "igdnte+te", "causal_igdnte+te"]]];
+const state = {dataset: "cc25", arm: "network"};
+try { Object.assign(state, JSON.parse(localStorage.getItem("final-arch") || "{}")); } catch (e) {}
+if (!DATASETS[state.dataset]) state.dataset = "cc25";
+if (!ARMS[state.arm]) state.arm = "network";
+
+const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+const fmt = n => n.toLocaleString("en-US");
+
+function diagram(r) {
+  // inter: the proposed interleaved unit, (GDN x 3 -> Transformer) x 3 -> attention residual -> TCN; 20 px wider for its taps.
+  const inter = !!r.groups, W = inter ? 270 : 250, X = 38, BW = 174, CX = X + BW / 2, H1 = 30, H2 = 40, GAP = 16;
+  let y = 6, out = [];
+  const arrow = (y0, y1) => out.push(`<line class="wire" x1="${CX}" y1="${y0}" x2="${CX}" y2="${y1 - 5}" stroke-width="1.2"/><polygon class="head" points="${CX - 4},${y1 - 6} ${CX + 4},${y1 - 6} ${CX},${y1}"/>`);
+  // Every ", " starts a new line (user, Nov 20; a thousands comma such as 2,500 has no space and stays), then a
+  // greedy wrap at spaces keeps each line inside the box (about 6.6 px per character at 12 px, 5.8 at 10.5 px).
+  const wrap = (text, max) => String(text).split(", ").flatMap(part => {
+    const lines = [];
+    for (const word of part.split(" ")) {
+      const last = lines.length - 1;
+      if (last >= 0 && (lines[last] + " " + word).length <= max) lines[last] += " " + word;
+      else lines.push(word);
+    }
+    return lines;
+  });
+  const box = (cls, title, sub) => {
+    const tl = title.length > 24 && title.includes(" · ") ? title.split(" · ") : wrap(title, 24), sl = sub ? wrap(sub, 28) : [];
+    const h = tl.length === 1 && sl.length <= 1 ? (sub ? H2 : H1) : 12 + 14 * tl.length + (sl.length ? 13 * sl.length + 2 : 0);
+    out.push(`<rect class="${cls}" x="${X}" y="${y}" width="${BW}" height="${h}" rx="5" stroke-width="1.4"/>`);
+    const first = tl.length === 1 && sl.length <= 1 ? (sub ? 16 : 19) : 17;
+    tl.forEach((line, i) => out.push(`<text x="${CX}" y="${y + first + 14 * i}" text-anchor="middle" font-size="12" font-weight="600">${esc(line)}</text>`));
+    const subStart = tl.length === 1 && sl.length <= 1 ? 31 : first + 14 * (tl.length - 1) + 14;
+    sl.forEach((line, i) => out.push(`<text class="sub" x="${CX}" y="${y + subStart + 13 * i}" text-anchor="middle" font-size="10.5">${esc(line)}</text>`));
+    const top = y; y += h; return [top, y];
+  };
+  const next = () => { arrow(y, y + GAP); y += GAP; };
+
+  const [inTop, inBottom] = box("plain", `input: 15 or 30 steps`, `${r.features} features per step`);
+  if (r.fourier_inputs) { next(); box("plain", "size encoding", `+${r.fourier_inputs} sin/cos features`); }
+  next(); box("plain", `Linear → width ${r.width}`);
+  next();
+  const frameTop = y - 5; y += 16;
+  out.push(`<text class="sub" x="${X + BW + 6}" y="${frameTop + 14}" text-anchor="end" font-size="10.5" font-weight="600">× ${r.repeats} repeat${r.repeats > 1 ? "s" : ""}</text>`);
+  const lastTe = r.stages.lastIndexOf("te"), joins = [];
+  const count = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  r.stages.forEach((s, i) => {
+    if (i) next();
+    // User, Nov 25 (~5:30 PM PST, final results page; same here): the interleaved models' GDN and Transformer boxes show
+    // heads and feed-forward size like every other model's.
+    const sub = s === "tcn" ? `kernel 3, dilation ${r.dilations.join("·")}`
+      : `${r.heads} heads, feed-forward ${r.feedforward}` + (s === "te" && !r.positions ? ", no positions" : "");
+    const title = s === "tcn" ? `TCN · ${r.tcn_blocks} blocks` : s === "te" ? `${r.causal ? "Causal " : ""}Transformer · ${count(r.te_layers, "layer")}` : `GDN · ${count(r.gdn_layers, "layer")}`;
+    let [top, bottom] = box(s === "te" && r.causal ? "te dashed" : s, title, sub);
+    if (!inter && s === "te" && r.attnres_layers) { next(); bottom = box("ar", "attention residual", "softmax mix over depth")[1]; }
+    if (i && r.skips.includes(s)) {
+      const a = top - GAP / 2, b = bottom + 7, sx = X - 16;
+      out.push(`<path class="wire" d="M${CX},${a} H${sx} V${b} H${CX - 9}" stroke-width="1.2"/><polygon class="head" points="${CX - 10},${b - 4} ${CX - 10},${b + 4} ${CX - 4},${b}"/>`);
+      out.push(`<text class="sub" x="${sx - 4}" y="${(a + b) / 2 + 4}" text-anchor="end" font-size="10">skip</text>`);
+      out.push(`<circle class="plain" cx="${CX}" cy="${b}" r="5" stroke-width="1.2"/><text x="${CX}" y="${b + 3.5}" text-anchor="middle" font-size="10" font-weight="600">+</text>`);
+      y = b + 5;
+      if (inter && s === "te") joins.push(b);
+    }
+    if (inter && i === lastTe && r.attnres_layers && !r.attnres_final) {
+      // The attention residual follows the last group. The last Transformer output flows straight in; taps on the
+      // right carry the outputs of the earlier groups of this repeat to it.
+      next();
+      const [aTop, aBottom] = box("ar", "attention residual", "softmax mix over depth");
+      const bus = X + BW + 18, ay = (aTop + aBottom) / 2, taps = joins.slice(0, -1);
+      if (taps.length) {
+        out.push(`<path class="tap" d="M${CX + 5},${taps[0]} H${bus} V${ay} H${X + BW + 6}" stroke-width="1.2"/>`);
+        taps.slice(1).forEach(t => out.push(`<path class="tap" d="M${CX + 5},${t} H${bus}" stroke-width="1.2"/><circle class="taphead" cx="${bus}" cy="${t}" r="2.2"/>`));
+        out.push(`<polygon class="taphead" points="${X + BW + 7},${ay - 4} ${X + BW + 7},${ay + 4} ${X + BW + 1},${ay}"/>`);
+        out.push(`<text class="sub" transform="translate(${bus + 11},${(taps[0] + ay) / 2}) rotate(-90)" text-anchor="middle" font-size="10">Transformer outputs</text>`);
+      }
+    }
+  });
+  y += 8;
+  out.push(`<rect class="frame" x="${X - 8}" y="${frameTop}" width="${BW + 16}" height="${y - frameTop}" rx="7" stroke-width="1.2"/>`);
+
+  // Repeat strip: one cell per repeat; cells whose Transformer stage holds an attention residual are marked.
+  const marks = {}, tePerRepeat = unit(r, "te");
+  for (let p = r.attnres_every; r.attnres_every && p <= r.repeats * tePerRepeat; p += r.attnres_every)
+    marks[Math.ceil(p / tePerRepeat)] = p;
+  if (r.repeats > 1) {
+    y += 8;
+    const cw = Math.min(16, (BW + 16) / r.repeats - 2), sx = X - 8;
+    for (let u = 1; u <= r.repeats; u++) {
+      const x = sx + (u - 1) * (cw + 2);
+      out.push(`<rect class="cell" x="${x}" y="${y}" width="${cw}" height="${cw}" rx="2.5" stroke-width="1.2"/>`);
+      out.push(`<text class="sub" x="${x + cw / 2}" y="${y + cw / 2 + 3.5}" text-anchor="middle" font-size="9.5" font-weight="600">${u}</text>`);
+    }
+    y += cw + 12;
+    out.push(`<text class="sub" x="${sx}" y="${y}" font-size="10">repeats${""}</text>`);
+    y += 4;
+  }
+  if (r.attnres_final) {
+    // Nov 25 (~6:15 PM PST), the interleaved models' second design: ONE attention residual after the last repeat, over the
+    // projected input and every layer's output (each GDN and Transformer layer of every repeat); the tap leaves the frame.
+    next();
+    const [aTop, aBottom] = box("ar", "attention residual", `input + all ${2 * r.repeats} layer outputs`);
+    const bus = X + BW + 18, ay = (aTop + aBottom) / 2, ty = frameTop + 24;
+    out.push(`<path class="tap" d="M${X + BW + 8},${ty} H${bus} V${ay} H${X + BW + 6}" stroke-width="1.2"/>`);
+    out.push(`<polygon class="taphead" points="${X + BW + 7},${ay - 4} ${X + BW + 7},${ay + 4} ${X + BW + 1},${ay}"/>`);
+    out.push(`<text class="sub" transform="translate(${bus + 11},${(ty + ay) / 2}) rotate(-90)" text-anchor="middle" font-size="10">every layer's output</text>`);
+  }
+  if (r.per_step) { next(); box("plain", "last step", `trained with a softsign-weighted loss at every step`); }
+  else { next(); box("plain", "mean over steps", `pooled vector, ${r.width} values`); }
+  next();
+  let headTop;
+  if (r.arm === "with_xgboost") {
+    [headTop] = box("xgb", "XGBoost", `≈ ${fmt(r.budget - r.target)} tree nodes → ${r.classes} classes`);
+    const rx = X + BW + (inter ? 40 : 22), my = headTop + H2 / 2, iy = (inTop + inBottom) / 2;
+    out.push(`<path class="wire" d="M${X + BW},${iy} H${rx} V${my} H${X + BW + 6}" stroke-width="1.2" stroke-dasharray="3 3"/><polygon class="head" points="${X + BW + 7},${my - 4} ${X + BW + 7},${my + 4} ${X + BW + 1},${my}"/>`);
+    out.push(`<text class="sub" transform="translate(${rx + 11},${(iy + my) / 2}) rotate(-90)" text-anchor="middle" font-size="10">raw inputs</text>`);
+  } else box("plain", `Linear → ${r.classes} classes`);
+  y += 6;
+  const label = `${NAME[r.model] || r.model} at ${BUDGET[r.budget]}: ${r.repeats} repeat${r.repeats > 1 ? "s" : ""} of ${r.stages.map(s => STAGE[s]).join(" then ")}, width ${r.width}`;
+  return {svg: `<svg${inter ? ' class="wide"' : ""} viewBox="0 0 ${W} ${y}" role="img" aria-label="${esc(label)}">${out.join("")}</svg>`, marks};
+}
+
+function caption(r, marks) {
+  const off = (r.parameters / r.target - 1) * 100;
+  let text = `<b>${fmt(r.parameters)}</b> network parameters (${off >= 0 ? "+" : "−"}${Math.abs(off).toFixed(0)}% of the ${fmt(r.target)} target).`;
+  const parts = [["te", "TE layers"], ["gdn", "GDN layers"], ["tcn", "TCN blocks"]].map(([s, word]) => [r.repeats * unit(r, s), word]).filter(([n]) => n);
+  text += ` ${parts.map(([n, word]) => `${n} ${word}`).join(", ")} in total.`;
+  const list = Object.values(marks);
+  if (list.length) text += ` ${list.length} attention residual${list.length > 1 ? "s" : ""}, one per repeat.`;
+  if (r.groups) text += ` Every GDN and Transformer layer: ${r.heads} heads, feed-forward ${r.feedforward}.`;
+  if (r.attnres_final) text += ` One attention residual after the last pair mixes the projected input and all ${2 * r.repeats} layer outputs.`;
+  if (r.proposed) text += ` ${esc(r.size_note)} Computed, not built.`;
+  return text;
+}
+
+// One model: its name, its chain in words, and one figure per budget.
+function band(name, rows) {
+  const set = rows.filter(r => r.model === name).sort((a, b) => a.budget - b.budget);
+  const r0 = set[0];
+  const chain = r0.groups
+    ? r0.attnres_final ? `(GDN → ${r0.causal ? "Causal Transformer" : "Transformer"}) repeated, then one attention residual over every layer, skip around each Transformer layer`
+    : `(GDN × ${r0.gdn_layers} → ${r0.causal ? "Causal Transformer" : "Transformer"}) × ${r0.groups} → attention residual` + (r0.tcn_blocks ? " → TCN, skip around each Transformer layer and the TCN" : ", skip around each Transformer layer")
+    : r0.stages.map(s => s === "te" && r0.causal ? "Causal Transformer" : STAGE[s]).join(" → ") + (r0.skips.length ? `, skip around ${r0.skips.map(s => STAGE[s]).join(" and ")}` : "");
+  return `<section class="model"><div><h2>${swatch(name)}${esc(NAME[name] || name)}</h2><div class="chain">${esc(chain)}</div></div><div class="row">` + set.map(r => {
+    const d = diagram(r);
+    return `<figure><h3>${BUDGET[r.budget]}<span>${r.repeats} × width ${r.width}</span></h3>${d.svg}<figcaption>${caption(r, d.marks)}</figcaption></figure>`;
+  }).join("") + `</div></section>`;
+}
+
+function render() {
+  const shown = ROWS.filter(r => r.dataset === state.dataset && r.arm === state.arm);
+  const rows = shown.filter(r => !r.proposed), proposed = shown.filter(r => r.proposed);
+  const present = new Set(rows.map(r => r.model));
+  const known = GROUPS.flatMap(([, list]) => list);
+  const groups = GROUPS.map(([title, list]) => [title, list.filter(n => present.has(n))])
+    .concat([["Other", [...present].filter(n => !known.includes(n))]]).filter(([, list]) => list.length);
+  document.getElementById("note").hidden = !(state.arm === "with_xgboost" && state.dataset !== "cc25");
+  document.getElementById("models").innerHTML = groups.map(([title, names]) => `<h2 class="group">${esc(title)}</h2>` + names.map(name => band(name, rows)).join("")).join("");
+  document.getElementById("proposed-models").innerHTML = PROPOSED.map(([title, names]) => `<h2 class="group">${esc(title)}</h2>`
+    + names.filter(name => proposed.some(r => r.model === name)).map(name => band(name, proposed)).join("")).join("");
+}
+
+function segment(id, options, key) {
+  const el = document.getElementById(id);
+  el.innerHTML = Object.entries(options).map(([value, text]) => `<button type="button" id="${id}-${value}" data-value="${value}">${text}</button>`).join("");
+  const sync = () => el.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", b.dataset.value === state[key]));
+  el.addEventListener("click", e => {
+    const b = e.target.closest("button"); if (!b) return;
+    state[key] = b.dataset.value; sync(); render();
+    try { localStorage.setItem("final-arch", JSON.stringify(state)); } catch (err) {}
+  });
+  sync();
+}
+segment("seg-dataset", DATASETS, "dataset");
+segment("seg-arm", ARMS, "arm");
+render();
+</script>

@@ -1,0 +1,264 @@
+<title>TETCN Tuning</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+/* Layout: status first, then per dataset and context one row per model with a card per budget (one small chart per tuned
+   rate), and the reading guide (rules of the search) last. Model colours: TCN blue, TE red, GDN gold, TETCN purple,
+   GDNTETCN near-black (user, Nov 20); purple re-stepped Nov 22 so it stays apart from the blue for colour-blind readers. */
+:root {
+  --bg: #f6f8fa; --surface: #ffffff; --fg: #18212b; --muted: #5b6875; --line: #d3dae1; --grid: #e6ebf0;
+  --series: #2a5db0; --best: #18212b; --good: #1d6b2f; --good-bg: #dcf1df; --busy: #8a5a00; --busy-bg: #fbeccb; --idle-bg: #e9edf1;
+  --s1: #1d4ed8; --s2: #c81e1e; --s3: #b88600; --s4: #86198f; --s5: #1f2328; --s6: #0d9488;
+  --display: "Space Grotesk", "Segoe UI", system-ui, sans-serif; --body: Inter, "Segoe UI", system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #10161c; --surface: #18212b; --fg: #e6ecf1; --muted: #9aa7b4; --line: #334150; --grid: #25303c;
+  --series: #7fb0f5; --best: #e6ecf1; --good: #86efac; --good-bg: #173a20; --busy: #fcd34d; --busy-bg: #453208; --idle-bg: #232e3a;
+  --s1: #60a5fa; --s2: #f87171; --s3: #facc15; --s4: #e2b3ff; --s5: #f1f3f5; --s6: #2dd4bf;
+  color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #10161c; --surface: #18212b; --fg: #e6ecf1; --muted: #9aa7b4; --line: #334150; --grid: #25303c;
+  --series: #7fb0f5; --best: #e6ecf1; --good: #86efac; --good-bg: #173a20; --busy: #fcd34d; --busy-bg: #453208; --idle-bg: #232e3a;
+  --s1: #60a5fa; --s2: #f87171; --s3: #facc15; --s4: #e2b3ff; --s5: #f1f3f5; --s6: #2dd4bf;
+  color-scheme: dark }
+body { background: var(--bg); color: var(--fg); font-family: var(--body); font-size: 15px; line-height: 1.5; }
+.wrap { max-width: 1240px; margin: 0 auto; padding-block: 28px 56px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: flex; flex-direction: column; gap: 20px; }
+h1 { font-family: var(--display); font-size: 1.8rem; font-weight: 600; margin: 0; text-wrap: balance; }
+h2 { font-family: var(--display); font-size: 1.35rem; font-weight: 600; margin: 0; }
+h3 { font-family: var(--display); font-size: 1.05rem; font-weight: 600; margin: 8px 0 0; }
+h4 { font-size: 0.9rem; font-weight: 600; margin: 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+p { margin: 0; max-width: 72ch; }
+a { color: inherit; text-decoration-color: var(--muted); text-underline-offset: 2px; }
+a:focus-visible { outline: 2px solid var(--series); outline-offset: 2px; }
+sup { font-size: 0.72em; line-height: 0; }
+.meta, .lede, .empty, .note { color: var(--muted); }
+.meta, .note, .empty { font-size: 0.85rem; font-variant-numeric: tabular-nums; }
+.stamp { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--fg); }
+header { display: flex; flex-direction: column; gap: 8px; }
+section { display: flex; flex-direction: column; gap: 12px; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 0.85rem; color: var(--muted); align-items: center; }
+.legend svg { width: 18px; height: 14px; display: inline-block; vertical-align: -2px; }
+.model { display: grid; grid-template-columns: 9.5rem minmax(0, 1fr); gap: 10px; align-items: start; }
+.modelname { font-weight: 600; padding-top: 10px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; min-width: 0; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 10px; min-width: 0; max-width: 440px;
+  display: flex; flex-direction: column; gap: 6px; }
+.charts { display: flex; flex-direction: column; gap: 4px; }
+.charts svg { width: 100%; max-width: 320px; height: auto; display: block; color: var(--fg); }
+.chip { font-size: 0.72rem; font-weight: 500; padding: 1px 7px; border-radius: 999px; white-space: nowrap; }
+.pgrid th, .pgrid td { padding: 3px 8px; text-align: center; border-bottom: 1px solid var(--grid); }
+.pgrid th[scope="row"] { text-align: left; font-weight: 500; color: var(--fg); padding-left: 0; }
+.pgrid thead th { color: var(--muted); font-weight: 500; font-size: 0.78rem; }
+.pgrid .ctxh { border-left: 1px solid var(--line); }
+.pgrid td:nth-child(2), .pgrid td:nth-child(6) { border-left: 1px solid var(--line); }
+.pgrid td.off { color: var(--muted); font-size: 0.78rem; }
+.pkey { display: flex; flex-wrap: wrap; gap: 4px 16px; max-width: none; margin-top: 6px; }
+.progress h3 .sub { font-weight: 400; margin-left: 6px; }
+.chip.tuned { background: var(--good-bg); color: var(--good); }
+.chip.search { background: var(--busy-bg); color: var(--busy); }
+.chip.wait { background: var(--idle-bg); color: var(--muted); }
+svg text { font-family: var(--body); }
+svg .hit { cursor: help; }
+svg .tick { font-size: 9.5px; fill: var(--muted); font-variant-numeric: tabular-nums; }
+svg .label { font-size: 10px; fill: var(--muted); }
+svg .value { font-size: 10.5px; font-weight: 600; fill: var(--fg); font-variant-numeric: tabular-nums; }
+svg .grid { stroke: var(--grid); stroke-width: 1; }
+svg .axis { stroke: var(--muted); stroke-width: 1; }
+svg .line { fill: none; stroke: var(--series); stroke-width: 2; stroke-linejoin: round; }
+svg .whisker { stroke: var(--series); stroke-width: 1; opacity: 0.55; }
+svg .dot { fill: var(--series); stroke: var(--surface); stroke-width: 2; }
+svg .open { fill: var(--surface); stroke: var(--muted); stroke-width: 1.5; }
+svg .off { fill: var(--muted); opacity: 0.45; }
+svg .ring { fill: none; stroke: var(--best); stroke-width: 2; }
+.compare { display: flex; flex-direction: column; gap: 8px; }
+.compare > .note { max-width: 100ch; }
+.comparegrid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+.comparegrid figure { margin: 0; min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px;
+  display: flex; flex-direction: column; gap: 8px; }
+.comparegrid figcaption { font-weight: 600; font-size: 0.9rem; }
+.comparebody { display: grid; grid-template-columns: minmax(300px, 520px) minmax(0, 1fr); gap: 12px 28px; align-items: start; }
+.comparechart { min-width: 0; }
+.comparechart svg { width: 100%; height: auto; display: block; }
+.comparechart svg .tick { font-size: 12px; } .comparechart svg .label { font-size: 12px; }
+.comparebody .scroll { margin-top: 0; min-width: 0; }
+/* User, Nov 30: click a size column of the final results table to sort the models by its test F1: highest first,
+   lowest first, then back to the usual order. Done in the page's script; the table itself is generated unsorted. */
+.ctable thead th:not(:first-child) { cursor: pointer; user-select: none; white-space: nowrap; }
+.ctable thead th:not(:first-child)::after { content: " ↕"; color: var(--muted); font-weight: 400; }
+.ctable thead th[aria-sort="descending"]::after { content: " ↓"; color: var(--fg); }
+.ctable thead th[aria-sort="ascending"]::after { content: " ↑"; color: var(--fg); }
+.ctable thead th:not(:first-child):focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
+.ctable { width: 100%; }
+.ctable th[scope="row"] { color: var(--fg); font-weight: 500; white-space: nowrap; }
+.ctable td { white-space: normal; vertical-align: top; min-width: 8.5rem; }
+.ctable .score { white-space: nowrap; }
+.ctable .na { color: var(--muted); }
+.sub { color: var(--muted); font-size: 0.8rem; }
+svg .cline { fill: none; stroke-width: 2; stroke-linejoin: round; }
+svg .cwhisker { stroke-width: 1; opacity: 0.6; }
+svg .cdot { stroke: var(--surface); stroke-width: 2; }
+svg .copen { fill: var(--surface); stroke-width: 2; }
+svg .cxgb { fill: var(--surface); stroke-width: 1.5; }
+/* Not tuned on the 0.01x3^n grid yet: the earlier (archived) search's result, dotted and faint. */
+svg .cearlier { fill: var(--surface); stroke-width: 1.5; stroke-dasharray: 2 2.5; opacity: 0.8; }
+svg .cearlier.s1 { stroke: var(--s1); } svg .cearlier.s2 { stroke: var(--s2); } svg .cearlier.s3 { stroke: var(--s3); } svg .cearlier.s4 { stroke: var(--s4); } svg .cearlier.s5 { stroke: var(--s5); } svg .cearlier.s6 { stroke: var(--s6); } 
+.ctable .earlier { color: var(--muted); }
+svg .cline.s1, svg .cwhisker.s1, svg .copen.s1, svg .cxgb.s1 { stroke: var(--s1); } svg .cdot.s1 { fill: var(--s1); }
+svg .cline.s2, svg .cwhisker.s2, svg .copen.s2, svg .cxgb.s2 { stroke: var(--s2); } svg .cdot.s2 { fill: var(--s2); }
+svg .cline.s3, svg .cwhisker.s3, svg .copen.s3, svg .cxgb.s3 { stroke: var(--s3); } svg .cdot.s3 { fill: var(--s3); }
+svg .cline.s4, svg .cwhisker.s4, svg .copen.s4, svg .cxgb.s4 { stroke: var(--s4); } svg .cdot.s4 { fill: var(--s4); }
+svg .cline.s5, svg .cwhisker.s5, svg .copen.s5, svg .cxgb.s5 { stroke: var(--s5); } svg .cdot.s5 { fill: var(--s5); }
+svg .cline.s6, svg .cwhisker.s6, svg .copen.s6, svg .cxgb.s6 { stroke: var(--s6); } svg .cdot.s6 { fill: var(--s6); }
+svg .cline.dash { stroke-dasharray: 6 4; }
+.lkey, .legend svg.lkey, .comparegrid svg.lkey { width: 18px; height: 8px; max-width: none; display: inline-block; vertical-align: 1px; margin: 0 7px 0 0; }
+svg.chart.s1 .line, svg.chart.s1 .whisker { stroke: var(--s1); } svg.chart.s1 .dot { fill: var(--s1); }
+svg.chart.s2 .line, svg.chart.s2 .whisker { stroke: var(--s2); } svg.chart.s2 .dot { fill: var(--s2); }
+svg.chart.s3 .line, svg.chart.s3 .whisker { stroke: var(--s3); } svg.chart.s3 .dot { fill: var(--s3); }
+svg.chart.s4 .line, svg.chart.s4 .whisker { stroke: var(--s4); } svg.chart.s4 .dot { fill: var(--s4); }
+svg.chart.s5 .line, svg.chart.s5 .whisker { stroke: var(--s5); } svg.chart.s5 .dot { fill: var(--s5); }
+svg.chart.s6 .line, svg.chart.s6 .whisker { stroke: var(--s6); } svg.chart.s6 .dot { fill: var(--s6); }
+svg.chart.dash .line { stroke-dasharray: 5 3; }
+.group { font-weight: 600; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 6px 0 -2px; }
+.controls { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center;
+  position: sticky; top: env(safe-area-inset-top, 0px); z-index: 20; background: var(--bg);
+  padding-block: 10px; border-bottom: 1px solid var(--line); }
+body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 21; background: var(--bg); }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--surface); }
+.seg button { font: inherit; font-size: 0.875rem; padding: 6px 12px; border: 0; background: transparent; color: var(--fg); cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--line); }
+.seg button[aria-pressed="true"] { background: var(--fg); color: var(--bg); }
+.seg button:focus-visible { outline: 2px solid var(--series); outline-offset: -2px; }
+.seglabel { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-right: 8px; }
+.ctx { display: flex; flex-direction: column; gap: 12px; }
+details summary { cursor: pointer; font-size: 0.9rem; color: var(--muted); }
+.scroll { overflow-x: auto; margin-top: 8px; }
+table { border-collapse: collapse; font-size: 0.85rem; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 4px 12px 4px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--muted); font-weight: 500; }
+.guide { border-top: 1px solid var(--line); padding-top: 20px; gap: 14px; scroll-margin-top: 70px; }
+.rules { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px 28px; margin: 0; padding: 0; list-style: none; }
+.rules li { min-width: 0; border-top: 1px solid var(--line); padding-top: 8px; font-size: 0.9rem; color: var(--muted); }
+.rules b { display: block; font-weight: 600; color: var(--fg); }
+@media (max-width: 1000px) { .comparebody { grid-template-columns: minmax(0, 1fr); } .comparechart { max-width: 560px; } }
+@media (max-width: 640px) { .model { grid-template-columns: 1fr; } .modelname { padding-top: 0; }
+  .controls { position: static; } .cards { grid-template-columns: minmax(0, 1fr); } }
+</style>
+
+<div class="wrap">
+  <header>
+    <h1>TETCN tuning</h1>
+    <!-- Dec 2: ten models (was eight); only 10M is paused. -->
+    <p class="lede">Learning-rate searches of the final TETCN experiments: ten models at 10K, 100K and 1M parameters (10M is paused), contexts 15 and 30, on three CESNET datasets. Each small chart is one setting: mean validation F1 against learning rate, 15 fits per point. <a href="#guide">How to read this page</a></p>
+    <p class="meta">Updated <span class="stamp"><!--STAMP--></span>. <!--SUMMARY--></p>
+    <div class="legend">
+      <span><svg viewBox="0 0 18 14"><circle cx="9" cy="7" r="4" fill="var(--series)"/></svg> rate with all 15 fits done (whisker = 1 SD)</span>
+      <span><svg viewBox="0 0 18 14"><circle cx="9" cy="7" r="5.5" fill="none" stroke="var(--best)" stroke-width="2"/><circle cx="9" cy="7" r="2.5" fill="var(--series)"/></svg> best so far</span>
+      <span><svg viewBox="0 0 18 14"><circle cx="9" cy="7" r="4" fill="var(--surface)" stroke="var(--muted)" stroke-width="1.5"/></svg> rate still running (fits done / 15)</span>
+      <span><svg viewBox="0 0 18 14"><circle cx="9" cy="7" r="2.5" fill="var(--muted)" opacity="0.45"/></svg> hybrids: other points tried, off this part's line</span>
+    </div>
+  </header>
+  <div class="controls">
+    <div><span class="seglabel">Dataset</span><span class="seg">
+      <button type="button" id="tab-dataset-cc25" data-key="dataset" data-value="cc25">CESNET-CC25</button><button type="button" id="tab-dataset-tls" data-key="dataset" data-value="tls_year22">TLS-Year22</button><button type="button" id="tab-dataset-quic" data-key="dataset" data-value="quic22">QUIC22</button></span></div>
+    <div><span class="seglabel">Context</span><span class="seg">
+      <button type="button" id="tab-context-15" data-key="context" data-value="15">15</button><button type="button" id="tab-context-30" data-key="context" data-value="30">30</button></span></div>
+  </div>
+  <!--SECTIONS-->
+  <section class="guide" id="guide" aria-labelledby="guide-h">
+    <h2 id="guide-h">How to read this page</h2>
+    <ul class="rules">
+      <li><b>What a chart shows</b>One setting (dataset, context, model, budget): mean validation F1 against learning rate, 15 fits per point (5 random-window splits × 3 seeds). A hybrid tunes one rate per part, so it has one chart per part. The line joins the points that differ from the best only in that part's rate; faint dots are the other points tried. Where the best has no neighbour along a part (a CC25 component point several steps from the searched grid, or a best the search did not go on to surround), that part's line runs through the search's own best or the point it explored around, and the ringed best sits off the line.</li>
+      <li><b>Axes</b>Every rate is 0.01×3<sup>n</sup> with n whole, and a search moves in factors of 3; the x axis shows n. Each chart's F1 scale runs from 0.1 below its lowest mean to 1.00, so scales differ between charts. A rate with no score (failed fits) sits on the floor.</li>
+      <li><b>Where a search starts</b>Base models at 10K start from the earlier CC25 tuning (TLS-Year22 and QUIC22: from CC25's best for the same setting). Larger base models start at a third of their own best rate one size down. cTE starts at TE's best rate for the same size, and a hybrid at its parts' own best rates for the same size. From Nov 22 a search does not wait for those: a rate not tuned yet is predicted (one factor of 3 lower per 10× parameters), and on TLS-Year22 and QUIC22 the GDN hybrids start with the TCN part one step higher (at 10K also the GDN part one step lower). Every start is on the 0.01×3<sup>n</sup> grid.</li>
+      <li><b>Re-runs on the 0.01×3<sup>n</sup> grid (Nov 22)</b>Until Nov 22 three groups of searches stepped in factors of 3 from starts that were not 0.01×3<sup>n</sup>: TE, cTE and the TE part at context 30 (0.02×3<sup>n</sup>), and GDN and the GDN part at context 15 (0.08×3<sup>n</sup>) and context 30 (0.005×3<sup>n</sup>). Those 90 settings were archived and are being re-run on 0.01×3<sup>n</sup>, marked ↻ in the progress grid until they are tuned. A re-run starts at the grid rate just below or just above its earlier best, whichever has the higher validation F1 on the line to the neighbouring point that was run; a setting whose earlier search had not settled starts from the usual rules. Until a re-run has a result, the comparison shows the earlier result, dotted and marked †.</li>
+      <li><b>Order of work</b>Context 15 is complete (all 90 settings tuned on Nov 28, their with-XGBoost fits finished on Nov 29). Context 30 is running, on CPUs and GPUs. On both CPUs and GPUs, TLS-Year22 and QUIC22 fits go before CC25&rsquo;s, and within each the setting with the least work left goes first, so settings finish one at a time. With-XGBoost fits are held until no network fit is queued or running. Budgets 10K, 100K and 1M are active; 10M stays paused.</li>
+      <li><b>When a search ends</b>Base models: when the best rate has a worse rate one factor of 3 away on each side. Hybrids decided before Nov 30 keep their earlier rule and result. Under the Nov 18 rule, the search moves to a better point only when it beats the current centre by more than 1 SD, and ends once some point has all its neighbours run and the best point found is within 1 SD of it; a finer search around that best is left for later. From Nov 22, GDN hybrids at 100K and above changed one part at a time (six one-part neighbours, no diagonal points). Since Nov 30, a hybrid's search changes one part's rate at a time (GDN first, then TCN, then Transformer) and repeats until every part has a worse point on each side, with no diagonal points. SD is that of the best point's 15 fits.</li>
+      <li><b>Extra rules on CC25</b>A CC25 hybrid's search also stops when every tried neighbour of the best is within 1 SD of it (a plateau); the same applies to the GDNTETCN 10K searches on TLS-Year22 and QUIC22. Base models do not stop that way (from Nov 23): on every dataset they need a worse rate on each side of the best. A CC25 hybrid's component point, each part at its base model's tuned rate, is run as well and becomes the reported best when it is within 2 SD of the search's best.</li>
+      <li><b>Causal models</b>cTE, cTETCN and GDNcTETCN (added Nov 20) are causal versions of TE, TETCN and GDNTETCN, listed under their twins with a dashed line. Each Transformer layer attends only to the current and earlier steps, with no positional encoding, and the model is trained with a loss at every step (softsign weights); its answer for a window is the last step's prediction. Same sizes as their twins.</li>
+      <li><b>What F1 means</b>The balanced macro F1 used to pick rates: macro F1 over classes, with windows weighted so every class counts equally. On CC25 the captures within a class also count equally (benign traffic is grouped by host pair). On TLS-Year22 and QUIC22 there is one group per class, so it is simply class-balanced. The plain macro F1 is lower: by about 0.02 on CC25, 0.14 on TLS-Year22 and 0.20 on QUIC22 (median over all finished fits, as of Nov 26).</li>
+<li><b>How many windows are scored</b>On TLS-Year22 and QUIC22 every fit is scored on 1 million validation and 1 million test windows (since Nov 25; 4.5 million before). The million are a subset of the earlier 4.5 million, and fits finished before the change were re-scored on them from their saved predictions, so all scores use the same windows. A fit&rsquo;s F1 moved by about 0.001 (0.007 at most). CC25&rsquo;s validation and test sets are a few thousand windows and are scored whole.</li>
+<li><b>iGDNTE and iGDNcTE</b>Added Nov 25: a GDN hybrid without a TCN, with its recurrent layers spaced out after Kimi K3, and its causal twin. Each repeat alternates 1 GDN layer and 1 Transformer layer (with a skip around it), repeated 2, 3 and 9 times at 10K, 100K and 1M, then one attention residual that mixes the projected input and every layer&rsquo;s output. Two rates each: the GDN part and the Transformer part. Drawn on the architectures page.</li>
+      <li><b>Fit counts</b>A fit is set aside when a rule or a person took it out of the queue, or when its job was cancelled before it finished. 10M is paused: its cards are left out and it shows as paused in the progress grid.</li>
+    </ul>
+  </section>
+</div>
+<script>
+(function () {
+  var state = { dataset: "cc25", context: "15" };
+  var buttons = document.querySelectorAll(".seg button");
+  function known(key, value) {
+    for (var i = 0; i < buttons.length; i++) {
+      if (buttons[i].getAttribute("data-key") === key && buttons[i].getAttribute("data-value") === value) return true;
+    }
+    return false;
+  }
+  try {
+    var saved = JSON.parse(localStorage.getItem("final-lr-tabs") || "{}");
+    if (known("dataset", saved.dataset)) state.dataset = saved.dataset;
+    if (known("context", saved.context)) state.context = saved.context;
+  } catch (e) {}
+  function apply() {
+    var i, el;
+    var sections = document.querySelectorAll("section[data-dataset]");
+    for (i = 0; i < sections.length; i++) sections[i].hidden = sections[i].getAttribute("data-dataset") !== state.dataset;
+    var blocks = document.querySelectorAll("div[data-context], figure[data-context]");
+    for (i = 0; i < blocks.length; i++) blocks[i].hidden = blocks[i].getAttribute("data-context") !== state.context;
+    for (i = 0; i < buttons.length; i++) {
+      el = buttons[i];
+      el.setAttribute("aria-pressed", state[el.getAttribute("data-key")] === el.getAttribute("data-value") ? "true" : "false");
+    }
+  }
+  for (var j = 0; j < buttons.length; j++) {
+    buttons[j].addEventListener("click", function () {
+      state[this.getAttribute("data-key")] = this.getAttribute("data-value");
+      apply();
+      try { localStorage.setItem("final-lr-tabs", JSON.stringify(state)); } catch (e) {}
+    });
+  }
+  apply();
+})();
+</script>
+<script>
+// Sorting of the final results table (user, Nov 30): none -> highest first -> lowest first -> none. Models without a
+// score in the chosen column stay at the bottom. Works on tables added later too (the handler sits on the document).
+(function () {
+  function score(row, col) {
+    var cell = row.children[col], s = cell && cell.querySelector(".score");
+    var v = s ? parseFloat(s.textContent) : NaN;
+    return isNaN(v) ? null : v;
+  }
+  function sortBy(th) {
+    var table = th.closest("table.ctable"); if (!table) return;
+    var heads = table.tHead.rows[0].children, col = Array.prototype.indexOf.call(heads, th); if (col < 1) return;
+    var body = table.tBodies[0], rows = Array.prototype.slice.call(body.rows);
+    rows.forEach(function (r, i) { if (!r.hasAttribute("data-order")) r.setAttribute("data-order", i); });
+    var now = th.getAttribute("aria-sort"), next = now === "descending" ? "ascending" : now === "ascending" ? "none" : "descending";
+    for (var i = 1; i < heads.length; i++) heads[i].setAttribute("aria-sort", "none");
+    th.setAttribute("aria-sort", next);
+    rows.sort(function (a, b) {
+      var oa = +a.getAttribute("data-order"), ob = +b.getAttribute("data-order");
+      if (next === "none") return oa - ob;
+      var va = score(a, col), vb = score(b, col);
+      if (va === null || vb === null) return va === vb ? oa - ob : va === null ? 1 : -1;
+      return (next === "descending" ? vb - va : va - vb) || oa - ob;
+    });
+    rows.forEach(function (r) { body.appendChild(r); });
+  }
+  function prepare() {
+    var heads = document.querySelectorAll("table.ctable thead th:not(:first-child)");
+    for (var i = 0; i < heads.length; i++) if (!heads[i].hasAttribute("tabindex")) {
+      heads[i].setAttribute("tabindex", "0"); heads[i].setAttribute("role", "columnheader button");
+      heads[i].setAttribute("aria-sort", "none"); heads[i].setAttribute("title", "Sort the models by test F1 at this size");
+    }
+  }
+  document.addEventListener("click", function (e) { var th = e.target.closest && e.target.closest("table.ctable thead th"); if (th) sortBy(th); });
+  document.addEventListener("keydown", function (e) {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    var th = e.target.closest && e.target.closest("table.ctable thead th"); if (th) { e.preventDefault(); sortBy(th); }
+  });
+  prepare();
+  new MutationObserver(prepare).observe(document.body, {childList: true, subtree: true});
+})();
+</script>
