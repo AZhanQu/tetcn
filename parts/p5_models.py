@@ -151,8 +151,8 @@ def _torch():
     return torch, nn, F
 
 
-GDN_IMPLEMENTATION = os.environ.get("TETCN_GDN", "")  # "" = automatic (fla kernel on GPU, chunked on CPU).
-GDN_FLA_CHECKED = False  # The fla kernel is used automatically only once checked against the recurrence on our GPUs.
+# "" or "chunked" = chunked_gated_delta_rule; "fla" = flash-linear-attention's GPU kernel; anything else = the per-step loop.
+GDN_IMPLEMENTATION = os.environ.get("TETCN_GDN", "")
 GDN_CHUNK = 16  # Fastest overall on 2 CPU threads (Nov 1 benchmark: 3-5x the per-step loop at contexts 30-240).
 _FLA = []
 
@@ -352,9 +352,8 @@ def build_model(config):
 
     def gated_delta_rule(q, k, v, g, beta):
         """o_t = S_t q_t with S_t = exp(g_t) S_{t-1} + beta_t (v_t - exp(g_t) S_{t-1} k_t) k_t^T (q already scaled).
-        GPU: flash-linear-attention's chunked Triton kernel when installed; otherwise the chunked form below
-        (chunked_gated_delta_rule); GDN_IMPLEMENTATION overrides ("recurrent", "chunked", "fla")."""
-        implementation = GDN_IMPLEMENTATION or ("fla" if q.is_cuda and GDN_FLA_CHECKED and _fla() is not None else "chunked")
+        The chunked form (chunked_gated_delta_rule) unless GDN_IMPLEMENTATION says "fla" or "recurrent"."""
+        implementation = GDN_IMPLEMENTATION or "chunked"
         if implementation == "fla":
             o, _ = _fla()(q, k, v, g, beta, scale=1.0)
             return o
@@ -474,24 +473,10 @@ def build_model(config):
                     x = after_layer(x)
             return self.norm(x)
 
-    class InterleavedAttention(nn.Module):
+    class InterleavedAttention(LayerwiseEncoder):
         """The Transformer layers of one interleaved repeat, run one at a time between its GDN groups: the same layers
         and initialisation as LayerwiseEncoder; positions (when on) are added on entry to each layer; `norm` closes
         the repeat after the attention residual."""
-        def __init__(self, width):
-            super().__init__()
-            self.position = SinusoidalPositionalEncoding(width, max(4096, config.context)) if config.positions else None
-            self.layers = nn.ModuleList(
-                nn.TransformerEncoderLayer(d_model=width, nhead=config.num_heads, dim_feedforward=config.feedforward_dim,
-                                           dropout=config.dropout, activation="gelu", batch_first=True, norm_first=False)
-                for _ in range(config.te_layers))
-            self.norm = nn.LayerNorm(width)
-            for name, parameter in self.layers.named_parameters():
-                if parameter.ndim > 1:
-                    nn.init.xavier_uniform_(parameter)
-                elif name.endswith("bias"):
-                    nn.init.zeros_(parameter)
-
         def layer(self, index, x, padding=None):
             if self.position is not None:
                 x = self.position(x)
@@ -528,7 +513,6 @@ def build_model(config):
             self.config = config
             self.order = STAGES[config.variant]
             width = config.stage_width(self.order[0])
-            self.width = width
             extra = 2 * config.fourier_bands * len(config.fourier_features)
             if extra:
                 self.register_buffer("fourier_index", torch.tensor(config.fourier_features), persistent=False)
@@ -666,39 +650,27 @@ def parameter_count_formula(config):
     F_in, C, k = config.input_features, config.num_classes, config.tcn_kernel_size
     order = STAGES[config.variant]
     widths = {"te": config.te_width, "tcn": config.tcn_width, "gdn": config.te_width}
-    if config.stacked:
-        d, f, h, e = widths[order[0]], config.feedforward_dim, config.num_heads, GDN_EXPAND_V
-        unit = 0
-        if "gdn" in order:
-            mixer = 2 * d * d + 2 * e * d * d + 2 * d * h + 2 * h + (2 * d + e * d) * GDN_CONV + e * (d // h) + e * d * d
-            # One closing LayerNorm per GDN stage; an interleaved repeat has te_layers GDN groups, each with its own.
-            closing = config.te_layers if config.variant in INTERLEAVED else 1
-            unit += (config.gdn_layers or config.te_layers) * (mixer + 4 * d + 2 * d * f + f + d) + closing * 2 * d
-        if "te" in order:
-            unit += config.te_layers * (4 * d * d + 4 * d + 2 * d * f + f + d + 4 * d) + 2 * d
-        stem = 0
-        if config.variant in STEM_VARIANTS:  # Depthwise: k weights + 1 bias per channel and dilation, then a LayerNorm.
-            stem = len(config.dilations()) * (k * d + d + 2 * d)
-        elif "tcn" in order:
-            unit += config.tcn_blocks * (2 * (d * d * k + d) + 4 * d)
-        inputs = F_in + 2 * config.fourier_bands * len(config.fourier_features)
-        return inputs * d + d + stem + config.repeats * unit + 2 * d * config.attnres_layers + d * C + C
-    total = F_in * widths[order[0]] + widths[order[0]]
+    first, out = widths[order[0]], widths[order[-1]]
+    d, w, f, h, e = config.te_width, config.tcn_width, config.feedforward_dim, config.num_heads, GDN_EXPAND_V
+    # One sum for both forms: an original model has 1 repeat, te_layers GDN layers and no Fourier inputs, attention
+    # residuals or stem; a stacked model has one shared width, so no bridges, and no attention pooling.
+    unit = stem = 0
     if "gdn" in order:
-        d, f, h, e = config.te_width, config.feedforward_dim, config.num_heads, GDN_EXPAND_V
         mixer = 2 * d * d + 2 * e * d * d + 2 * d * h + 2 * h + (2 * d + e * d) * GDN_CONV + e * (d // h) + e * d * d
-        total += config.te_layers * (mixer + 4 * d + 2 * d * f + f + d) + 2 * d
+        # One closing LayerNorm per GDN stage; an interleaved repeat has te_layers GDN groups, each with its own.
+        closing = config.te_layers if config.variant in INTERLEAVED else 1
+        unit += (config.gdn_layers or config.te_layers) * (mixer + 4 * d + 2 * d * f + f + d) + closing * 2 * d
     if "te" in order:
-        d, f = config.te_width, config.feedforward_dim
-        layer = 4 * d * d + 4 * d + 2 * d * f + f + d + 4 * d
-        total += config.te_layers * layer + 2 * d
-    if "tcn" in order:
-        w = config.tcn_width
-        total += config.tcn_blocks * (2 * (w * w * k + w) + 4 * w)
+        unit += config.te_layers * (4 * d * d + 4 * d + 2 * d * f + f + d + 4 * d) + 2 * d
+    if config.variant in STEM_VARIANTS:  # Depthwise: k weights + 1 bias per channel and dilation, then a LayerNorm.
+        stem = len(config.dilations()) * (k * first + first + 2 * first)
+    elif "tcn" in order:
+        unit += config.tcn_blocks * (2 * (w * w * k + w) + 4 * w)
+    inputs = F_in + 2 * config.fourier_bands * len(config.fourier_features)
+    total = inputs * first + first + stem + config.repeats * unit + 2 * first * config.attnres_layers
     for before, after in zip(order, order[1:]):  # Bridges.
         if widths[before] != widths[after]:
             total += widths[before] * widths[after] + widths[after]
-    out = widths[order[-1]]
     if config.variant == "tetcn_attention":
         h = max(1, out // 2)
         total += out * h + h + h + 1

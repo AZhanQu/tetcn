@@ -122,8 +122,12 @@ def main(argv=None):
     worker.add_argument("--threads", type=int, default=2)
     worker.add_argument("--idle-exit-minutes", type=float, default=30)
     worker.add_argument("--deadline-hours", type=float, default=46)
+    studies = {"repro": reproduction_study, "reverse": reverse_study, "grid": grid_study, "all": all_stages,
+               "tcn_sweep": tcn_sweep, "context_sweep": context_sweep, "context_horizon": context_horizon, "hybrid_sweep": hybrid_sweep, "confirm": confirm, "lr_tune": lr_tune, "lr_grid": lr_grid, "confirm_temporal": confirm_temporal, "lr_wide": lr_wide, "lr_tune_seeds": lr_tune_seeds,
+               "final_cc25": lambda: final_study("cc25"), "final_tls_year22": lambda: final_study("tls_year22"),
+               "final_quic22": lambda: final_study("quic22")}
     study = commands.add_parser("study", help="Run a study driver (restartable).")
-    study.add_argument("name", choices=["repro", "reverse", "grid", "all", "tcn_sweep", "context_sweep", "context_horizon", "hybrid_sweep", "confirm", "lr_tune", "lr_grid", "confirm_temporal", "lr_wide", "lr_tune_seeds", "final_cc25", "final_tls_year22", "final_quic22"])
+    study.add_argument("name", choices=list(studies))
     commands.add_parser("status", help="Queue and registry summary.")
     summarize = commands.add_parser("summarize", help="Write CSV/JSON tables of every study.")
     summarize.add_argument("--out", default=str(Path(__file__).resolve().parent / "results"))
@@ -148,10 +152,7 @@ def main(argv=None):
                         for _ in range(args.processes)]
             sys.exit(wait_for_workers(children, sharing) if sharing else max(child.wait() for child in children))
     elif args.command == "study":
-        {"repro": reproduction_study, "reverse": reverse_study, "grid": grid_study, "all": all_stages,
-         "tcn_sweep": tcn_sweep, "context_sweep": context_sweep, "context_horizon": context_horizon, "hybrid_sweep": hybrid_sweep, "confirm": confirm, "lr_tune": lr_tune, "lr_grid": lr_grid, "confirm_temporal": confirm_temporal, "lr_wide": lr_wide, "lr_tune_seeds": lr_tune_seeds,
-         "final_cc25": lambda: final_study("cc25"), "final_tls_year22": lambda: final_study("tls_year22"),
-         "final_quic22": lambda: final_study("quic22")}[args.name]()
+        studies[args.name]()
     elif args.command == "status":
         queue_status()
     elif args.command == "summarize":
