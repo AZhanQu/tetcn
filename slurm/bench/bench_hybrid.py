@@ -1,7 +1,8 @@
 """Nov 1 benchmark: GDN recurrent vs chunked (CPU) vs fla kernel (GPU) training steps, and train-step time of
 the hybrid sweep shapes. Run: srun ... .venv/bin/python slurm/bench/bench_hybrid.py cpu|cuda"""
-import importlib.util, os, sys, time, torch
-spec = importlib.util.spec_from_file_location("t", "/home/users/azq/tetcn/tetcn.py"); t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t)
+import sys, time, torch
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2])); import tetcn as t
 dev = sys.argv[1]; torch.set_num_threads(2)
 part = sys.argv[2] if len(sys.argv) > 2 else "all"
 def sync():

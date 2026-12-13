@@ -6,12 +6,13 @@ Run: .venv/bin/python slurm/sweep_plot.py
 import csv
 import statistics
 from collections import defaultdict
+from pathlib import Path
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-OUT = "/home/users/azq/tetcn/results"
+OUT = Path(__file__).resolve().parents[1] / "results"
 DESIGNS = [("time_blocks", "Time blocks"), ("random_windows", "Random windows"), ("temporal", "Temporal")]
 MAX_CONTEXT = {"time_blocks": 120, "random_windows": 60, "temporal": 240}
 SIZE_STEPS = [1, 2, 4, 8, 16]

@@ -10,9 +10,10 @@ import statistics
 import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 RUNS = os.environ.get("TETCN_RUNS", "/scratch/users/azq/tetcn_runs")
-OUT = "/home/users/azq/tetcn/results"
+OUT = Path(__file__).resolve().parents[1] / "results"
 STUDY = f"{RUNS}/studies/tcn_sweep_cc25"
 DESIGNS = ["time_blocks", "random_windows", "temporal"]
 MAX_CONTEXT = {"time_blocks": 120, "random_windows": 60, "temporal": 240}  # Mostly-real input (Oct 31).

@@ -1,7 +1,6 @@
 """Fill results/final_architectures.template.html with results/final_architectures.json -> final_architectures.html.
 Run after slurm/final_architectures.py: .venv/bin/python slurm/final_architectures_page.py"""
 import json
-import math
 from pathlib import Path
 
 results = Path(__file__).resolve().parents[1] / "results"
@@ -19,9 +18,6 @@ for row in rows:
 #   With the TCN (iGDNTETCN, iGDNcTETCN): the GDN hybrids' solved sizes (repeats, width, heads, feed-forward); + 4 x width
 #     parameters per repeat, because each of the three GDN groups ends in its own LayerNorm (3 x 2 x width against one
 #     2 x width for the single GDN stage).
-#   Without the TCN (iGDNTE, iGDNcTE): the 4 TCN blocks and their skip are dropped and the width is solved again to the
-#     same budget, by the rule of final_model in parts/p10_studies.py (width steps of 2 below 16 and 4 above, 2 heads when
-#     the width is not a multiple of 4, feed-forward between 3x and 5x the width, nearest 4x among candidates within 1%).
 GDN_EXPAND_V, GDN_CONV, TCN_KERNEL = 2, 4, 3  # As in parts/p5_models.py.
 
 
@@ -35,24 +31,6 @@ def count(row, width, feedforward, heads, tcn_blocks, group_norms):
     tcn_block = 2 * (d * d * TCN_KERNEL + d) + 4 * d
     unit = 9 * gdn_layer + group_norms * 2 * d + 3 * te_layer + 2 * d + 2 * d + tcn_blocks * tcn_block  # + closing norm + attention residual
     return (row["features"] + row["fourier_inputs"]) * d + d + row["repeats"] * unit + d * row["classes"] + row["classes"]
-
-
-def solve_without_tcn(row):
-    """Width, heads, feed-forward and parameters of the interleaved model without TCN nearest the row's target."""
-    best, width = None, 0
-    while width < 4096:
-        width += 2 if width < 16 else 4
-        heads = 4 if width % 4 == 0 else 2
-        smallest = None
-        for feedforward in range(3 * width, 5 * width + 1, 2):
-            parameters = count(row, width, feedforward, heads, 0, 3)
-            key = (round(abs(math.log(parameters / row["target"])), 2), abs(feedforward - 4 * width))
-            if best is None or key < best[0]:
-                best = (key, width, heads, feedforward, parameters)
-            smallest = parameters if smallest is None else min(smallest, parameters)
-        if smallest > 2 * row["target"]:
-            break
-    return best[1:]
 
 
 NAMES = {"gdntetcn+te+tcn": "GDNTETCN", "causal_gdntetcn+te+tcn": "GDNcTETCN"}

@@ -10,9 +10,10 @@ import statistics
 import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 RUNS = os.environ.get("TETCN_RUNS", "/scratch/users/azq/tetcn_runs")
-OUT = "/home/users/azq/tetcn/results"
+OUT = Path(__file__).resolve().parents[1] / "results"
 # The converged 120-epoch sweep by default; the 60-epoch reference run with
 # CONTEXT_STUDY=context_sweep_cc25 CONTEXT_PREFIX=context_sweep_60ep.
 STUDY = f"{RUNS}/studies/{os.environ.get('CONTEXT_STUDY', 'context_sweep_120ep_cc25')}"

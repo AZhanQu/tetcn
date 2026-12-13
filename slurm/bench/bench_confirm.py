@@ -4,8 +4,10 @@ and GPUs the fits ran on. Per shape: one training step (batch 128, forward + bac
 window at batch 1024 (throughput) and at batch 1 (latency of one window). Random weights and inputs: timing only.
 Writes results/confirm_timing_<device>.csv.
 Run: srun ... .venv/bin/python slurm/bench/bench_confirm.py cpu|cuda [threads, default 2 as in the fits]"""
-import csv, importlib.util, statistics, sys, time, torch
-spec = importlib.util.spec_from_file_location("t", "/home/users/azq/tetcn/tetcn.py"); t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t)
+import csv, statistics, sys, time, torch
+from pathlib import Path
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT)); import tetcn as t
 dev = sys.argv[1]
 threads = int(sys.argv[2]) if len(sys.argv) > 2 else 2
 torch.set_num_threads(threads)
@@ -53,7 +55,7 @@ for (name, design, context), (score, base) in sorted(t.confirm_selection().items
     rows.append(row)
     print(row, flush=True)
     del net, optimizer
-path = f"/home/users/azq/tetcn/results/confirm_timing_{dev}.csv"
+path = ROOT / "results" / f"confirm_timing_{dev}.csv"
 with open(path, "w", newline="") as handle:
     writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
     writer.writeheader(); writer.writerows(rows)

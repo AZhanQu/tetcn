@@ -7,12 +7,13 @@ import csv
 import os
 import statistics
 from collections import defaultdict
+from pathlib import Path
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-OUT = "/home/users/azq/tetcn/results"
+OUT = Path(__file__).resolve().parents[1] / "results"
 PREFIX = os.environ.get("CONTEXT_PREFIX", "context_sweep")  # context_sweep_60ep: the 60-epoch reference.
 VARIANTS = [("tcn", "TCN"), ("transformer", "TE"), ("gdn", "GDN")]
 DESIGNS = [("time_blocks", "Time blocks"), ("random_windows", "Random windows"), ("temporal", "Temporal")]
@@ -110,14 +111,7 @@ def by_model(points, path):
         for j, (design, title) in enumerate(DESIGNS):
             ax = axes[i][j]
             for variant, model_name in VARIANTS:
-                xs, best, mean = [], [], []
-                for context in contexts_of(design):
-                    cells = [[r[metric] for r in points.get((variant, design, context, step), []) if metric in r] for step in SIZE_STEPS]
-                    cells = [statistics.mean(c) for c in cells if len(c) == 3]
-                    if cells:
-                        xs.append(context)
-                        best.append(max(cells))
-                        mean.append(statistics.mean(cells))
+                xs, best, mean = best_and_mean(points, variant, design, metric)
                 if not xs:
                     continue
                 color = MODEL_COLORS[variant]

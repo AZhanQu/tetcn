@@ -6,13 +6,11 @@ Run: .venv/bin/python slurm/lr_tune_seeds_table.py
 """
 import json
 import statistics
-import sys
 from collections import defaultdict
 
-sys.path.insert(0, "/home/users/azq/tetcn/slurm")
-import lr_tune_table as tune  # noqa: E402  (loads tetcn.py as tune.t)
-from lr_grid_table import ci, f4, write_csv  # noqa: E402
-from lr_tune_table import mean, metrics, multiplier, paired  # noqa: E402
+import lr_tune_table as tune  # Loads tetcn.py as tune.t.
+from lr_grid_table import ci, f4, write_csv
+from lr_tune_table import mean, metrics, multiplier, paired
 
 t = tune.t
 STUDY = t.RUNS_ROOT / "studies" / "lr_tune_seeds_cc25"

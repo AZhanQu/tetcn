@@ -1,5 +1,5 @@
 """Dec 3 (user, Dec 3 2026): read-only table of the 10M final-experiment settings: the planned set, which are active at the
-current stage (T.FINAL_10M_STAGE), the start rates before and after the Dec 3 rule for hybrids, the spec and model size, the
+current stage (T.FINAL_10M_STAGE), the start rates in force and the proposed ones for hybrids, the spec and model size, the
 initial queue prefix final_queue gives the first-round fits (must be 990 or 991), and the priority slurm/finish_first.py
 would then assign. Contrast rows: a context-30 1M setting and its with-XGBoost arm.
 
@@ -8,9 +8,8 @@ Run: .venv/bin/python slurm/bench/dryrun_10m.py <folder holding tetcn.py>
 Nothing is written by this process. final_queue would queue through T.ensure and T.write_json; both are replaced by recorders,
 and an audit hook records every file opened for writing or renamed or removed by this process; the list must be empty.
 The start rates replicate final_study's rule for a setting that is not yet started (grid_starts.jsonl, then trials.jsonl,
-then final_start snapped to the 0.01 x 3^n grid); finished points come from decisions.jsonl instead of a replay. The "old"
-start is final_hybrid_start, the rule before Dec 3 (the same as the new start for base models). Fits per first round: 3 points
-x 15 fits. The GPU memory estimate is _fit_need_gb of parts/p8_trials.py."""
+then final_start snapped to the 0.01 x 3^n grid); finished points come from decisions.jsonl instead of a replay. Fits per first
+round: 3 points x 15 fits. The GPU memory estimate is _fit_need_gb of parts/p8_trials.py."""
 import importlib.util
 import os
 import sys
@@ -73,15 +72,6 @@ def driver_start(dataset, key, finished, grid, started):
         return None, "waits"
     steps = {group: round(T.final_grid_steps(rate)) for group, rate in start.items()}
     return T.final_grid_rates(steps), "rule"
-
-
-def old_start(dataset, key, finished, new):
-    """The start before Dec 3: hybrids from their components (final_hybrid_start), base models unchanged."""
-    name = key[0]
-    if name in T.FINAL_BASE:
-        return new
-    old = T.final_hybrid_start(dataset, name, key[1], key[2], finished)
-    return old if old is not None else new
 
 
 def study_view(dataset):
@@ -161,7 +151,7 @@ def main():
     contrast_x = describe("tls_year22", "gdn", 1_000_000, 30, *finished_all["tls_year22"], label="1M context 30 with-XGBoost",
                           arm="with_xgboost")
     rows.extend([contrast_1m, contrast_x])
-    print("Planned 10M settings and contrast rows. old start = before Dec 3 (hybrids from their components); new = the start now.")
+    print("Planned 10M settings and contrast rows.")
     print("initial = the file prefix final_queue gives the entry (must be 990/991); sweep = finish_first.priority_of (or moved aside).")
     header = (f"{'dataset':<11}{'model':<26}{'ctx':>4}{'arm':>13}{'active':>8}  {'in force (components)':<38}{'proposed (own 1M/3)':<38}"
               f"{'source':<12}{'params':>11}{'width':>6}{'rep':>5}{'need GB':>9}{'class':>8}{'initial':>8}{'sweep':>12}")
