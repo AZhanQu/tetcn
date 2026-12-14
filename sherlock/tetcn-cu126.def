@@ -12,6 +12,7 @@ From: python:3.12.3-slim-bookworm
     # GPU variant: Sherlock's GPU driver (550, CUDA 12.4) cannot run the cu130 build, so torch 2.14.1 comes from the cu126
     # index with its own CUDA 12 libraries; every other package is the exact freeze (minus the importlib backport).
     grep -vE "^(importlib|torch|triton|nvidia-[^=]*|cuda-bindings|cuda-pathfinder|cuda-toolkit)==" /opt/requirements.txt > /opt/requirements.sherlock.txt
+    grep "^nvidia-nccl-cu13==" /opt/requirements.txt >> /opt/requirements.sherlock.txt  # xgboost 3.4.1 declares it (its GPU path; TETCN runs xgboost on CPU)
     pip install --no-cache-dir --no-deps -r /opt/requirements.sherlock.txt
     pip install --no-cache-dir torch==2.14.1 --index-url https://download.pytorch.org/whl/cu126
     pip check || true
