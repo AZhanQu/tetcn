@@ -22,6 +22,12 @@ FIXTURE = Path(__file__).resolve().parent / "fixtures" / "data_signatures.json"
 DERIVED = Path(os.environ.get("TETCN_DATA", "/scratch/users/azq/tetcn_data")) / "derived"
 POOLS = ["cc25/context30", "tls_year22/context30", "quic22/context30"]
 VOLATILE = {"code_sha256", "created_utc"}  # Differ between builds of identical data.
+# Dec 14: written as null by code after the audit fixes; data prepared before them (FarmShare, Oct 23) lacks the key.
+NULL_OPTIONAL = {"stacking_unavailable"}
+# Dec 14: scaler means and scales come from float32 data (resolution ~1.2e-7); a pool rebuilt on another CPU can
+# differ in the last bit of a few values, which moves them by ~1e-9. 1e-6 still catches any real data difference.
+REL_TOL = 1e-6
+FINAL_STEPS = (15, 30)  # The final study's contexts: scaler_s10 files belong to earlier studies.
 
 
 def describe(pool):
@@ -32,14 +38,15 @@ def describe(pool):
     for path in files:
         if path.exists():
             content = json.loads(path.read_text())
-            found[str(path.relative_to(DERIVED))] = {k: v for k, v in content.items() if k not in VOLATILE}
+            found[str(path.relative_to(DERIVED))] = {k: v for k, v in content.items()
+                                                     if k not in VOLATILE and not (k in NULL_OPTIONAL and v is None)}
     return found
 
 
 def same(a, b):
-    """Equal, with floats (scaler means and scales) compared to 9 significant digits."""
+    """Equal, with floats (scaler means and scales) compared to a relative tolerance of REL_TOL."""
     if isinstance(a, float) or isinstance(b, float):
-        return isinstance(a, (int, float)) and isinstance(b, (int, float)) and math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12)
+        return isinstance(a, (int, float)) and isinstance(b, (int, float)) and math.isclose(a, b, rel_tol=REL_TOL, abs_tol=1e-12)
     if isinstance(a, dict) and isinstance(b, dict):
         return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
     if isinstance(a, list) and isinstance(b, list):
@@ -56,7 +63,9 @@ def main():
     reference = json.loads(FIXTURE.read_text())
     different = [name for name in reference if name in here and not same(reference[name], here[name])]
     missing = [name for name in reference if name not in here]
-    needed = [name for name in missing if "/random_windows_" in name or name.count("/") == 2]  # Pool info and the final design.
+    needed = [name for name in missing if name.count("/") == 2 or (
+        "/random_windows_" in name and not any(name.endswith(f"scaler_s{s}.json") for s in range(1, 100) if s not in FINAL_STEPS))]
+    # Pool info and the final design (its splits and the scalers of the final contexts).
     for name in different:
         keys = [k for k in reference[name] if not same(reference[name][k], here[name].get(k))]
         print(f"DIFFERENT {name}: {', '.join(keys)}")
