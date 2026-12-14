@@ -1,0 +1,75 @@
+{
+  "kind": "fit",
+  "data": {
+    "dataset": "quic22",
+    "context": 30,
+    "design": "random_windows",
+    "split_index": 3,
+    "subset": "stack"
+  },
+  "model": {
+    "variant": "igdnte",
+    "te_width": 32,
+    "te_layers": 1,
+    "num_heads": 4,
+    "feedforward_dim": 77,
+    "tcn_width": 0,
+    "tcn_blocks": 0,
+    "tcn_kernel_size": 3,
+    "tcn_dilations": [],
+    "dropout": 0.1,
+    "fourier_features": [
+      2
+    ],
+    "repeats": 3,
+    "skips": [
+      "te"
+    ],
+    "gdn_layers": 1,
+    "attnres_final": true,
+    "_parameters": 74911
+  },
+  "train": {
+    "schedule": "warmup_linear",
+    "epochs": 120,
+    "batch_size": 128,
+    "epoch_samples": 16384,
+    "learning_rates": {
+      "encoder": 0.003333,
+      "gdn": 0.003333
+    },
+    "weight_decay": 0.0001,
+    "gradient_clip": 1.0,
+    "min_delta": 0.0001,
+    "epoch_val_max": 50000,
+    "warmup_epochs": 1,
+    "monitor": "loss",
+    "micro_batch": 128
+  },
+  "seed": 42,
+  "tags": {
+    "stage": "final",
+    "arm": "with_xgboost",
+    "variant": "igdnte+te",
+    "budget": 100000,
+    "context": 30,
+    "seed": 42,
+    "design": "random_windows",
+    "split": 3,
+    "lr_exponents": [
+      0,
+      -1
+    ]
+  },
+  "xgboost": {
+    "node_cap": 25000,
+    "max_depth": 3
+  },
+  "resources": {
+    "device": "cpuv12",
+    "cpu_hours": 8.4
+  },
+  "pipeline_version": "tetcn-py-1",
+  "id": "3d1206e9c105c561f23184aa",
+  "queued_utc": "2026-12-01T03:51:51.277878Z"
+}

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Equivalence harness: proves that an edited tetcn.py (the CANDIDATE) behaves exactly like the REFERENCE
-(tetcn.py at git tag baseline-live, the code the 113,816 registry lines were produced with).
+(tetcn.py at git tag baseline-live-20261213: the live code of Dec 13 2026, build 7cf8082a2d0e; the registry lines were
+produced by the code before it, tag baseline-live, which stays available with --ref-tag baseline-live).
 
 Run (from anywhere; CPU only, 4 threads by default):
     $PY tests/equivalence.py                      # all layers; reference extracted from the git tag
@@ -100,7 +101,8 @@ SAMPLE_FILE = FIXTURES / "registry_sample.jsonl"
 TABLE_FILE = FIXTURES / "dataset_table.json"
 LIVE_RUNS = Path(os.environ.get("TETCN_LIVE_RUNS", "/scratch/users/azq/tetcn_runs"))
 DEFAULT_DATA = "/scratch/users/azq/tetcn_data"
-REFERENCE_TAG = "baseline-live"
+REFERENCE_TAG = "baseline-live-20261213"  # Dec 13: the live code after the Dec 13 changes (was "baseline-live", build a89ddb4df326).
+PREVIOUS_REFERENCE_TAG = "baseline-live"
 _LOADED = itertools.count()
 _TEMP_ROOTS = []
 
@@ -249,11 +251,11 @@ def load_module(path, runs_dir, tag):
     return module
 
 
-def extract_reference(target):
-    """tetcn.py at the baseline tag, written to target (a file in the temporary directory)."""
-    done = subprocess.run(["git", "-C", str(REPO), "show", f"{REFERENCE_TAG}:tetcn.py"], capture_output=True)
+def extract_reference(target, tag=REFERENCE_TAG):
+    """tetcn.py at the reference tag, written to target (a file in the temporary directory)."""
+    done = subprocess.run(["git", "-C", str(REPO), "show", f"{tag}:tetcn.py"], capture_output=True)
     if done.returncode != 0:
-        raise SystemExit(f"cannot read {REFERENCE_TAG}:tetcn.py from git ({done.stderr.decode()[:200]}); pass --ref")
+        raise SystemExit(f"cannot read {tag}:tetcn.py from git ({done.stderr.decode()[:200]}); pass --ref")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(done.stdout)
     return target
@@ -2205,6 +2207,7 @@ LAYERS = {1: ("L1 api", layer_api), 2: ("L2 specs", layer_specs), 3: ("L3 replay
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--ref", help=f"reference tetcn.py (default: extracted from git tag {REFERENCE_TAG})")
+    parser.add_argument("--ref-tag", default=REFERENCE_TAG, help=f"git tag of the reference (default {REFERENCE_TAG}; {PREVIOUS_REFERENCE_TAG} = the Dec 3-12 code)")
     parser.add_argument("--cand", default=str(REPO / "tetcn.py"), help="candidate tetcn.py (default: the one next to tests/)")
     parser.add_argument("--removed", default="", help="comma-separated top-level names the cleanup removed on purpose")
     parser.add_argument("--layers", default="1,2,3,4,5", help="layers to run, e.g. 1,2,3")
@@ -2240,7 +2243,7 @@ def main():
     report = Report()
     started = time.time()
     try:
-        ref_path = Path(args.ref).resolve() if args.ref else extract_reference(tmp / "reference" / "tetcn.py")
+        ref_path = Path(args.ref).resolve() if args.ref else extract_reference(tmp / "reference" / "tetcn.py", args.ref_tag)
         cand_path = Path(args.cand).resolve()
         digest = {tag: hashlib.sha256(path.read_bytes()).hexdigest() for tag, path in (("reference", ref_path), ("candidate", cand_path))}
         print(f"reference {ref_path} sha256 {digest['reference'][:12]}\ncandidate {cand_path} sha256 {digest['candidate'][:12]}"

@@ -9,8 +9,11 @@ as possible"): within each context, GPU workers take the 1M-and-larger fits firs
 fits first; each device reaches the other's fits only when its own are gone. Measured Nov 22: a GPU is the only
 device that can run the 1M GDN hybrids inside a 48-hour job, and those are 80% of the GPU work left, while the CPU
 jobs can finish every 10K/100K fit on their own in about a week. Inside a tier the order is still finish-first.
-priority = tier (0 or 250) + min(249, 35 * log10(1 + minutes)), plus 500 at context 30.
-Order in force: see priority_of and the constants below; the paragraphs here are history.
+priority = tier (0 or 250) + min(249, 35 * log10(1 + minutes)), plus 500 at context 30; the queue classes of the
+former dedicated GPU workers (gpusec, gpusmall) keep the earlier formula.
+CONTEXT 15 ONLY (user, Nov 24, 5:10 PM PST): context 30 is on hold and its queue entries are moved aside; GPUs run 1M
+context 15, CPUs 10K and 100K context 15 (GPU_ORDER, PAUSED_CONTEXTS). This is the order in force; the paragraphs
+around it are the history.
 SMALL TO LARGE (user, Nov 22, 7:50 PM PST, with the re-grid onto 0.01x3^n: "Follow a similar philosophy as before, where
 we prioritize tuning settings one at a time, small to large"). This replaces the device tiers above: on every device the
 order is 10K, then 100K, then 1M (a larger model's start comes from the smaller one's tuned rate); inside a budget,
@@ -18,6 +21,7 @@ context 15 before context 30; inside that, the setting with the least work left 
 priority = 300 per budget step + 150 at context 30 + min(149, 21 * log10(1 + minutes)).
 The sweep also moves aside (to <runs>/queue_offgrid_20261122) every queue entry of a fit that the re-grid archived, so an
 archived fit is never started again (one that is running needs no entry to finish).
+Dec 13 (coord): queue entries of class `remote` belong to fits running on another cluster; they count as running work and are never renamed, held or moved.
 Run on a login node: setsid nohup .venv/bin/python slurm/finish_first.py --loop 600 >> logs/drivers/finish_first.out 2>&1 &"""
 import collections
 import json
@@ -26,6 +30,8 @@ import os
 import sys
 import time
 from pathlib import Path
+
+from filelock import FileLock, Timeout
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import tetcn as T
@@ -67,7 +73,13 @@ GPU_FIRST_DATASETS = {"tls_year22", "quic22"}
 # Dec 3 (user, Dec 3 2026): the 10M settings that are active now (stage 1 of the staged start). Kept here as a literal, not
 # imported from parts/p10_studies.py: slurm/bench/test_finish_first_10m.py fails if this differs from
 # T.FINAL_10M_SETTINGS or from slurm/bench/page_audit.py.
-FINAL_10M_ACTIVE = {("tls_year22", "gdn", 10_000_000, 15), ("tls_year22", "gdn", 10_000_000, 30)}
+# Dec 13 (user, Dec 13 2026): "Start all 12 now" = stage 3: GDN, iGDNTE and iGDNcTE on TLS-Year22 and QUIC22, contexts 15 and 30.
+FINAL_10M_ACTIVE = {("tls_year22", "gdn", 10_000_000, 15), ("tls_year22", "gdn", 10_000_000, 30),
+                    ("quic22", "gdn", 10_000_000, 15), ("quic22", "gdn", 10_000_000, 30),
+                    ("tls_year22", "igdnte+te", 10_000_000, 15), ("tls_year22", "igdnte+te", 10_000_000, 30),
+                    ("quic22", "igdnte+te", 10_000_000, 15), ("quic22", "igdnte+te", 10_000_000, 30),
+                    ("tls_year22", "causal_igdnte+te", 10_000_000, 15), ("tls_year22", "causal_igdnte+te", 10_000_000, 30),
+                    ("quic22", "causal_igdnte+te", 10_000_000, 15), ("quic22", "causal_igdnte+te", 10_000_000, 30)}
 
 
 def resumed_10m(setting):
@@ -86,6 +98,26 @@ _QUIET = {}
 PAUSED_TAG = "20261124"
 OFFGRID_TAG = "offgrid_20261122"
 _ARCHIVED = {"at": 0.0, "ids": set()}
+# Dec 13 (coord): the folders whose `remote` markers and held entries are searched for remote ids (see _sweep).
+HELD_FOLDERS = (XGBOOST_HOLD, f"queue_paused_ctx30_{PAUSED_TAG}", f"queue_paused_10m_{PAUSED_10M_TAG}")
+# Dec 13 (coord, review): a coord journal counts as remote only while its fit is hidden, offered, claimed or being taken back.
+# A "restored" journal (the fit is back on FarmShare, its entries restored) must not, or its held entry is never released.
+REMOTE_JOURNAL_STATES = ("hiding", "hidden", "confirmed", "offered", "claimed", "revoke_wanted")
+
+
+def remote_journal_ids(coord):
+    """Ids of coord journals in a REMOTE_JOURNAL_STATES state (read from each journal file)."""
+    found = set()
+    folder = coord / "journal"
+    if folder.exists():
+        for path in folder.glob("*.json"):
+            try:
+                state = json.loads(path.read_text(encoding="utf-8")).get("state")
+            except (OSError, ValueError, AttributeError):
+                continue  # Unreadable right now: the remote marker in queue/ still counts.
+            if state in REMOTE_JOURNAL_STATES:
+                found.add(path.stem)
+    return found
 
 
 def priority_of(cls, setting, minutes):
@@ -98,6 +130,14 @@ def priority_of(cls, setting, minutes):
         # Dec 3 (user, Dec 3 2026): 10M network fits after every 1M context-30 GPU fit (950-989) and before the with-XGBoost
         # arms (999). Least work left first; context 15 before context 30 on ties. Work saturates at 149 for 10M (about
         # 10^7 estimated CPU minutes), so the ranks are 990-997 and context 30 adds one: 990-998.
+        # User, Dec 13 2026: "Prioritize TLS and QUIC fits over CC25." TLS/QUIC 10M fits now rank 960-968, ahead of CC25's
+        # 1M context-30 GPU fits (970-989); a CC25 10M fit (none is active) would rank 990-998 as before.
+        # Dec 13 (user, Dec 13 2026: "Double it for 10M now"): 10M length 16 and FINAL_10M_CPU_FACTOR 40 double the CPU estimate of
+        # one 10M fit (final_cpu_minutes: 12,600 -> 25,200 minutes; x 8 below). The band stays 960-968 in every queue state
+        # (test_finish_first_10m). Checked on the Dec 13 builds: a 10M setting with 3 or 4 fits waiting moves one step later
+        # (e.g. TLS GDN context 15: 966 -> 967); from 5 fits on, the priority equals the length-8 one.
+        if setting[0] in GPU_FIRST_DATASETS:
+            return 960 + min(7, work // 17) + (1 if setting[3] == 30 else 0)
         return 990 + min(7, work // 17) + (1 if setting[3] == 30 else 0)
     if cls.startswith("cpu") and (setting[4] == "with_xgboost" or setting[3] in PAUSED_CONTEXTS):
         # User, Nov 26 (~9:10 PM PST): "Let's start CPUs on the XGBoost arms and then the context 30 fits." On CPU, after every
@@ -105,7 +145,10 @@ def priority_of(cls, setting, minutes):
         if setting[4] == "with_xgboost":
             # User, Nov 29 (5 PM PST): "Put XGBoost at the very very end." Last on every class, and held out of the queue
             # while any network fit is queued or running (see sweep). This replaces the Nov 26 rule above for the arms.
-            return 999
+            # User, Dec 13 2026: "Start whatever jobs can fit on the CPU cores" and "Prioritize TLS and QUIC fits over
+            # CC25". CPU-class with-XGBoost entries are no longer held (see sweep) and rank TLS/QUIC 950-973, then CC25
+            # 975-998, least work left first. Their GPU-class entries stay held and last (999).
+            return (950 if setting[0] in GPU_FIRST_DATASETS else 975) + min(23, work // 7)
         # User, Nov 29 (5 PM PST), with context 15 complete: "let's prioritize TLS and QUIC fits for context 30."
         # On CPU: TLS/QUIC 950-973, then CC25 975-998; least work left first within each.
         return (950 if setting[0] in GPU_FIRST_DATASETS else 975) + min(23, work // 7)
@@ -186,7 +229,9 @@ def measured_hours():
                 except ValueError:
                     continue
                 key = tags.get(record.get("id"))
-                if key and record.get("status") == "ok" and record.get("seconds") and not str(record.get("device", "")).startswith("cuda"):
+                # Dec 13 (coord): records with a "site" key are imported from another cluster; they do not change these estimates.
+                if key and record.get("status") == "ok" and record.get("seconds") and "site" not in record \
+                        and not str(record.get("device", "")).startswith("cuda"):
                     hours[key].append(record["seconds"] / 3600)
         table = {}
         for key, values in hours.items():
@@ -221,6 +266,16 @@ def lower_estimate(identifier, setting):
     return True
 
 
+def _claimed(identifier, now):
+    """A fit some worker is running (fresh claim). Nov 28 (~5:40 PM PST): only unclaimed GPU network fits hold back a context's
+    with-XGBoost arms, so once every context-15 search fit is running, idle GPUs take context 15's arms (940) before the
+    context-30 1M fits (950+): context 30 stays behind all of context 15 (user, Nov 28)."""
+    try:
+        return now - (T.RUNS_ROOT / "claims" / identifier).stat().st_mtime < T.STALE_CLAIM_SECONDS
+    except FileNotFoundError:
+        return False
+
+
 def setting_of(identifier):
     if identifier not in _SPECS:
         try:
@@ -234,8 +289,33 @@ def setting_of(identifier):
     return _SPECS[identifier]
 
 
+COORD_SWEEPS = {"n": 0}  # Dec 13 (coord): sweeps completed by this process, written to coord/finish_first.json.
+
+
 def sweep():
+    """One pass of the queue order. Dec 13 (coord): it runs under the queue lock shared with the coord broker
+    (slurm/coord_broker.py), so no hide or restore moves an entry while this sweep renames them."""
+    coord = T.RUNS_ROOT / "coord"
+    coord.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(str(coord / "queue.lock"))
+    try:
+        lock.acquire(timeout=300)
+    except Timeout:
+        print(time.strftime("%F %T"), "skipped: queue lock busy", flush=True)
+        return
+    try:
+        _sweep(coord)
+    finally:
+        lock.release()
+
+
+def _sweep(coord):
     queue = T.RUNS_ROOT / "queue"
+    # Dec 13 (coord): ids with a `remote` marker (their fit runs on another cluster) or a remote-state coord journal. Their
+    # entries are never renamed, held or moved aside; the markers count as running work.
+    remote_ids = {name.rsplit(".", 1)[0].split("_")[-1] for folder in (queue, *(T.RUNS_ROOT / name for name in HELD_FOLDERS))
+                  if folder.exists() for name in os.listdir(folder) if name.count("_") >= 2 and name.split("_", 2)[1] == "remote"}
+    remote_ids |= remote_journal_ids(coord)
     # Dec 3 (item 1b): entries of a setting that is active now come back from the Dec 3 held folder (queue_paused_10m_<tag>), when
     # their trial has no result. Only that folder is scanned: never the Nov 13 folder named queue_paused_10m.
     held_10m = T.RUNS_ROOT / f"queue_paused_10m_{PAUSED_10M_TAG}"
@@ -245,26 +325,28 @@ def sweep():
             if len(parts) != 3:
                 continue
             setting = setting_of(parts[2].rsplit(".", 1)[0])
-            if setting is None or not resumed_10m(setting) or (T.trial_dir(parts[2].rsplit(".", 1)[0]) / "result.json").exists():
+            if setting is None or not resumed_10m(setting) or (T.trial_dir(parts[2].rsplit(".", 1)[0]) / "result.json").exists() \
+                    or parts[2].rsplit(".", 1)[0] in remote_ids:
                 continue
             try:
                 os.rename(path, queue / path.name)
             except FileNotFoundError:
                 pass
-    entries = []
+    entries, remote_entries = [], []
     for entry in queue.iterdir():
         parts = entry.name.split("_", 2)
         if len(parts) != 3 or not entry.name.endswith(".json"):
             continue
         identifier = parts[2].rsplit(".", 1)[0]
         setting = setting_of(identifier)
-        if setting is not None:
-            entries.append((entry, parts[0], parts[1], parts[2], identifier, setting))
+        if setting is not None:  # Dec 13 (coord): a `remote` entry is a fit running on another cluster: never renamed or held.
+            (remote_entries if parts[1] == "remote" else entries).append((entry, parts[0], parts[1], parts[2], identifier, setting))
     now, remaining, counted = time.time(), collections.Counter(), set()
     archived, aside, kept, paused, lowered = archived_ids(), 0, [], 0, 0
     # Nov 26 (~9:10 PM PST): CPU-class with-XGBoost and context-30 entries are no longer held (user: "start CPUs on the XGBoost
     # arms and then the context 30 fits"); held copies of them go back to the queue every sweep. GPU-class ones stay held.
     live_ids = {item[4] for item in entries if item[2].startswith("gpu")}  # Fits with a GPU entry in queue/ already.
+    live_ids |= remote_ids  # Dec 13 (coord): a fit running on another cluster is live.
     # Nov 29: nothing comes back from XGBOOST_HOLD here any more (CPU-class arms are held too); its release is below.
     for held_dir in tuple(T.RUNS_ROOT / f"queue_paused_ctx{c}_{PAUSED_TAG}" for c in PAUSED_CONTEXTS):
         if held_dir.exists():
@@ -274,8 +356,10 @@ def sweep():
                 if len(parts) != 3:
                     continue
                 identifier = parts[2].rsplit(".", 1)[0]
+                if identifier in remote_ids or parts[1] == "remote":
+                    continue
                 setting = setting_of(identifier) if not parts[1].startswith("cpu") else None
-                resumed = (setting is not None  # Network and with-XGBoost (re-held below).
+                resumed = (setting is not None and held_dir.name != XGBOOST_HOLD  # Network and with-XGBoost (re-held below).
                            and (setting[2] in GPU_RESUMED.get(setting[3], ()) or resumed_10m(setting)) and identifier not in live_ids
                            and not (T.trial_dir(identifier) / "result.json").exists())
                 if not (parts[1].startswith("cpu") or resumed):
@@ -295,14 +379,20 @@ def sweep():
     # fit runs), and released after XGBOOST_RELEASE_SWEEPS sweeps without one. Before: per context, GPU class only.
     other = sum(1 for item in entries if item[5][4] != "with_xgboost" and item[4] not in archived
                 and not (T.trial_dir(item[4]) / "result.json").exists())
+    # Dec 13 (coord): a network fit running on another cluster counts as queued or running work.
+    other += sum(1 for item in remote_entries if item[5][4] != "with_xgboost" and not (T.trial_dir(item[4]) / "result.json").exists())
     _QUIET["all"] = 0 if other else _QUIET.get("all", 0) + 1
     hold = {context: _QUIET["all"] < XGBOOST_RELEASE_SWEEPS for context in (15, 30)}
+    # User, Dec 13 2026: "Start whatever jobs can fit on the CPU cores." CPU-class with-XGBoost entries are never held; the
+    # GPU-class entries of the same fits stay held as before (a fit runs once: whichever entry a worker claims first).
+    cpu_class = lambda name: name.split("_", 2)[1].startswith("cpu") if name.count("_") >= 2 else False
     held = 0
     if (T.RUNS_ROOT / XGBOOST_HOLD).exists():
         for path in (T.RUNS_ROOT / XGBOOST_HOLD).glob("*.json"):
             parts = path.name.split("_", 2)
             setting = setting_of(parts[2].rsplit(".", 1)[0]) if len(parts) == 3 else None
-            if setting is None or hold.get(setting[3], True):
+            if setting is None or parts[1] == "remote" or parts[2].rsplit(".", 1)[0] in remote_ids \
+                    or (hold.get(setting[3], True) and not cpu_class(path.name)):
                 continue
             os.rename(path, queue / path.name)
             held -= 1
@@ -310,7 +400,7 @@ def sweep():
             print(time.strftime("%F %T"), f"{-held} with-XGBoost entries released (no network fit queued or running for {XGBOOST_RELEASE_SWEEPS} sweeps)", flush=True)
     for item in entries:  # Archived fits nobody is running leave the queue.
         entry, identifier = item[0], item[4]
-        if hold.get(item[5][3], True) and item[5][4] == "with_xgboost":
+        if hold.get(item[5][3], True) and item[5][4] == "with_xgboost" and not item[2].startswith("cpu"):
             target = T.RUNS_ROOT / XGBOOST_HOLD
             target.mkdir(exist_ok=True)
             try:
@@ -369,6 +459,13 @@ def sweep():
                 lowered += lower_estimate(identifier, setting)
             except Exception as error:  # Never let a spec that cannot be rewritten stop the re-ranking.
                 print(time.strftime("%F %T"), "estimate not lowered:", identifier, type(error).__name__, error, flush=True)
+    for _, _, _, _, identifier, setting in remote_entries:  # Dec 13 (coord): counts as running; never renamed.
+        if identifier in counted or (T.trial_dir(identifier) / "result.json").exists():
+            continue
+        counted.add(identifier)
+        dataset, name, budget, _, _ = setting
+        minutes = T.final_cpu_minutes(name, budget) * (1 if dataset == "cc25" else 8)
+        remaining[setting] += minutes * 0.5
     moved = 0
     for entry, old, cls, rest, identifier, setting in entries:
         new = priority_of(cls, setting, remaining[setting])
@@ -388,6 +485,9 @@ def sweep():
             pass
     first = sorted((priority_of("gpuv7", s, m), s[:4], round(m)) for s, m in remaining.items())[:4]
     print(time.strftime("%F %T"), f"{len(entries)} entries, {len(remaining)} settings, {moved} renamed, {aside} archived entries moved aside, {paused} paused-context entries moved aside, {lowered} CPU-time estimates lowered, {held} with-XGBoost entries held back; first: {first}", flush=True)
+    # Dec 13 (coord): the broker checks that this file changes, which shows finish_first is alive and knows the markers.
+    COORD_SWEEPS["n"] += 1
+    T.write_json(coord / "finish_first.json", {"coord_aware": 1, "sweeps": COORD_SWEEPS["n"], "pid": os.getpid()})
 
 
 if __name__ == "__main__":

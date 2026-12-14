@@ -2,8 +2,7 @@
 does not need out of the queue (moved to <runs>/queue_diagonal_20261130, not deleted). Fits already running are left.
 Only hybrids not decided under an older rule. Usage: drop_diagonal_points.py [--apply]"""
 import sys, json, os, time, collections
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, "/home/users/azq/tetcn")
 import tetcn as T
 R = T.RUNS_ROOT; apply = "--apply" in sys.argv; now = time.time()
 HYB = [m for m in T.FINAL_MODELS if m not in T.FINAL_BASE]
@@ -11,7 +10,7 @@ aside = R / "queue_diagonal_20261130"
 entries = collections.defaultdict(list)
 for name in os.listdir(R / "queue"):
     p = name.split("_", 2)
-    if len(p) == 3: entries[p[2][:-5]].append(name)
+    if len(p) == 3 and p[1] != "remote": entries[p[2][:-5]].append(name)  # Dec 13 (coord): a `remote` marker is never moved.
 moved = {}
 for ds in T.FINAL_DATASETS:
     study = T.Study(f"final_{ds}", priority=100)

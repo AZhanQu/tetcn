@@ -1391,7 +1391,11 @@ FINAL_SEEDS = [42, 43, 44]
 FINAL_DESIGN = "random_windows"
 FINAL_SPLITS = [0, 1, 2, 3, 4]
 FINAL_RUNS = [(split, seed) for split in FINAL_SPLITS for seed in FINAL_SEEDS]
-FINAL_LENGTH = {10_000: 1, 100_000: 2, 1_000_000: 4, 10_000_000: 8}  # x 7,680 steps of batch 128.
+# Dec 13 (user, Dec 13 2026): "Double it for 10M now": 10M training length 8 -> 16. The length-8 10M fits were archived
+# (slurm/final_10m_length_archive.py); stage 1 restarts on the new length with new trial ids (epoch_samples changes, so the
+# trial id changes). 10K, 100K and 1M are unchanged. Users: final_spec only. The 10M CPU estimate has its own literal
+# (FINAL_10M_CPU_FACTOR), changed by hand to match.
+FINAL_LENGTH = {10_000: 1, 100_000: 2, 1_000_000: 4, 10_000_000: 16}  # x 7,680 steps of batch 128.
 FINAL_BASE = ["tcn", "transformer", "gdn", FINAL_CAUSAL + "transformer"]
 FINAL_BASE_OF_GROUP = {"tcn": "tcn", "encoder": "transformer", "gdn": "gdn"}
 
@@ -1405,7 +1409,9 @@ def final_base_of(name, group):
 # Dec 3 (user, Dec 3 2026): "I want to start 10M after context 30 finishes enough to allow GPU spots." 10M fits are GPU-only and
 # were never measured on CPU. Their CPU-minute estimate only ranks the queue (slurm/finish_first.py): 10x the 1M estimate
 # (about 10x the parameters) times 2 (training length 8 against 4). Unmeasured.
-FINAL_10M_CPU_FACTOR = 20
+# Dec 13 (user, Dec 13 2026: "Double it for 10M now", FINAL_LENGTH 8 -> 16): the factor doubles with it, 20 -> 40 (about 10x
+# the parameters times 4, training length 16 against 4). Still unmeasured; the 10M ranks in finish_first keep the 960-968 band.
+FINAL_10M_CPU_FACTOR = 40
 
 
 def final_cpu_minutes(name, budget):
@@ -1493,7 +1499,9 @@ assert FINAL_10M_STAGES[1] <= FINAL_10M_STAGES[2] <= FINAL_10M_STAGES[3] and FIN
 # PROCEDURE to raise the stage (Dec 3): 1) change FINAL_10M_STAGE below; 2) make the same change in the literal ACTIVE sets of
 # slurm/finish_first.py (FINAL_10M_ACTIVE) and slurm/bench/page_audit.py (RESUMED_10M_SETTINGS); 3) run slurm/bench/test_finish_first_10m.py
 # (it fails while the three lists differ); 4) rebuild tetcn.py with ./build.sh; 5) restart slurm/finish_first.py; 6) restart the drivers.
-FINAL_10M_STAGE = 1
+# Dec 13 (user, "Start all 12 now"): stage 3, the procedure above followed (FINAL_10M_ACTIVE and RESUMED_10M_SETTINGS hold the same
+# twelve settings; test_finish_first_10m.py checks them).
+FINAL_10M_STAGE = 3
 FINAL_10M_SETTINGS = FINAL_10M_STAGES[FINAL_10M_STAGE]  # Only these 10M settings run (final_paused).
 # User, Nov 20: "nail down a loss scheme before tuning": the causal models' tuning waits for the step-weighting study
 # (slurm/step_weights_study.py); their settings are not started or continued and their queued fits sit in
@@ -1890,15 +1898,17 @@ def _final_decisions(dataset):
     return {tuple(d["cell"]): d for d in map(json.loads, open(path))} if path.exists() else {}
 
 
-# PROPOSAL, awaiting the owner's approval: False keeps the Nov 20 rule for every hybrid (its same-size components' rates, final_hybrid_start).
-FINAL_10M_HYBRID_OWN_START = False
+# Dec 13 (user, Dec 13 2026: "Own 1M rate, one step down"): True makes each part of a 10M hybrid start one grid step (a third) below
+# the same hybrid's tuned 1M rate for that part (final_10m_hybrid_start). False restores the Nov 20 rule for every hybrid
+# (its same-size components' rates, final_hybrid_start).
+FINAL_10M_HYBRID_OWN_START = True
 
 
 def final_10m_hybrid_start(dataset, name, context, finished):
-    """PROPOSAL, awaiting the owner's approval; not in force while FINAL_10M_HYBRID_OWN_START is False. Each part would start one
-    grid step (a third) below the same hybrid's tuned 1M rate for that part, the base models' rule ("a third of their own best
-    rate one size down"). It would replace the Nov 20 rule (the components' rates, final_hybrid_start). Only for 10M, and only
-    when the same hybrid, dataset and context has a 1M decision; None otherwise. Every rate is 0.01 x 3^n."""
+    """Dec 13 decision (FINAL_10M_HYBRID_OWN_START is True): each part starts one grid step (a third) below the same hybrid's
+    tuned 1M rate for that part, the base models' rule ("a third of their own best rate one size down"). It replaces the Nov 20
+    rule (the components' rates, final_hybrid_start) for 10M only, and only when the same hybrid, dataset and context has a 1M
+    decision; None otherwise (final_start then falls back to final_hybrid_start). Every rate is 0.01 x 3^n."""
     decision = finished.get((name, 1_000_000, context)) or _final_decisions(dataset).get((name, 1_000_000, context))
     if decision is None or set(decision["rates"]) != set(final_groups(name)):
         return None
@@ -1925,7 +1935,7 @@ def final_start(dataset, key, finished):
     if name == FINAL_CAUSAL + "transformer":
         twin = finished.get(("transformer", budget, context))
         return twin["rates"] if twin else None
-    if name not in FINAL_BASE and budget == 10_000_000 and FINAL_10M_HYBRID_OWN_START:  # Off until the owner approves (see there).
+    if name not in FINAL_BASE and budget == 10_000_000 and FINAL_10M_HYBRID_OWN_START:  # Dec 13: on (see there).
         own = final_10m_hybrid_start(dataset, name, context, finished)
         if own is not None:
             return own

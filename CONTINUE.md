@@ -7,13 +7,14 @@ were not run on a second machine.
 
 ## 0. Rules first
 
-1. **One owner per dataset.** The final study is three studies: `final_cc25`, `final_tls_year22`,
-   `final_quic22`. Each has its own driver and its own state files. Never run the same study at two sites at
-   once: both would run every open fit, and because results differ in the last digits between machines, the two
-   drivers can pick different best points and then queue different trials. Agree which site owns which dataset
-   before starting a driver (section 7).
+1. **One planner.** FarmShare runs the three drivers, `finish_first.py` and the coord broker
+   (`slurm/coord_broker.py`, section 7). Another cluster only pulls individual fits through the `coord` branch
+   (its bridge, `slurm/coord_bridge.py`). It never runs a driver, `finish_first.py` or a keeper that queues work.
+   Never run the same study at two sites at once: results differ in the last digits between machines, so two
+   drivers can pick different best points and queue different trials.
 2. **One driver per study, one `finish_first.py` loop and one keeper per run folder.** A second copy of any of
-   them double-queues or double-submits.
+   them double-queues or double-submits. One broker per run folder and one bridge per remote run folder (both
+   refuse a second copy).
 3. **Same data, same code.** Trial ids cover the spec, not the data and not the code. Run `tests/check_data.py`
    after getting the data and `tests/run_all.sh` after any code change (sections 2 and 3).
 4. **Do not undo the standing decisions** in section 6. They are the user's.
@@ -22,7 +23,7 @@ were not run on a second machine.
 ## 1. Code and environment
 
 ```
-git clone https://github.com/AZhanQu/tetcn.git && cd tetcn      # branch main
+git clone --single-branch --branch main https://github.com/AZhanQu/tetcn.git && cd tetcn   # branch main (the coord branch's result history stays out)
 python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
 mkdir -p logs/drivers
 export TETCN_DATA=/path/to/tetcn_data TETCN_RUNS=/path/to/tetcn_runs   # set both on every machine, in every shell
@@ -53,7 +54,8 @@ PY=.venv/bin/python tests/run_all.sh
 ```
 
 This rebuilds `tetcn.py` from `parts/` and runs `tests/equivalence.py`, which compares it with the reference
-build (git tag `baseline-live`, the code that produced the finished trials): same trial ids for thousands of
+build (git tag `baseline-live-20261213`, the live code of Dec 13 2026, build 7cf8082a2d0e; before Dec 13 the tag was
+`baseline-live`, still available with `--ref-tag baseline-live`): same trial ids for thousands of
 specs, same models and outputs for a sample of real finished trials, same results of short training runs, same
 decisions of the study drivers in a simulation. About 12 minutes on 4 CPU threads. The training layer needs the
 CC25 derived data and skips itself, with a message, when it is absent; run the suite again once the data is
@@ -128,20 +130,48 @@ On the new machine: `zstd -dc tetcn_state.tar.zst | tar -xf - -C "$TETCN_RUNS"` 
 
 ## 5. Starting
 
-From the repository root, after `source slurm/env.sh`, in this order, one copy of each:
+From the repository root, after `source slurm/env.sh`, in this order, one copy of each. **Everything in this block is
+FarmShare only, never on another cluster** (section 7): a driver there would queue every open fit of its dataset in that
+site's run folder, so those fits would run twice.
 
 ```
+# FarmShare only: never on another cluster (section 7)
 setsid nohup $PY slurm/finish_first.py --loop 600 >> logs/drivers/finish_first.out 2>&1 < /dev/null &
-for ds in cc25 tls_year22 quic22; do          # only the datasets this site owns
+for ds in cc25 tls_year22 quic22; do          # FarmShare only: never on another cluster (section 7)
   setsid nohup $PY $CODE study final_$ds >> logs/drivers/final_$ds.out 2>&1 < /dev/null &
 done
 ```
 
-`finish_first.py` orders the queue and holds back what must wait: the with-XGBoost fits until no network fit is
-queued or running, and the 10M fits outside the active stage. Without it a site runs the with-XGBoost fits at
+`finish_first.py` orders the queue and holds back what must wait: the GPU-class with-XGBoost fits until no network fit
+is queued or running, and the 10M fits outside the active stage. Without it a site runs the with-XGBoost fits at
 once, against the user's decision.
 
-**With Slurm**, also start the keeper, which keeps worker jobs submitted while work is queued:
+**Restarting finish_first (FarmShare).** `finish_first.py` does not write its own PID file: `logs/drivers/finish_first.pid`
+is written by whoever starts it, so write it at every start. Never start a second loop while the first runs (rule 2):
+
+```
+old=$(cat logs/drivers/finish_first.pid)
+ps -o args= -p "$old" | grep -q 'finish_first.py' && kill "$old"    # the PID is checked first, so a reused PID is never killed
+while ps -p "$old" >/dev/null 2>&1; do sleep 1; done                 # wait until the old loop has really exited
+ps -ef | grep '[f]inish_first.py'                                    # expect nothing
+setsid nohup $PY slurm/finish_first.py --loop 600 >> logs/drivers/finish_first.out 2>&1 < /dev/null &
+echo $! > logs/drivers/finish_first.pid
+ps -o pid=,args= -p "$(cat logs/drivers/finish_first.pid)"           # expect: the PID and `.../slurm/finish_first.py --loop 600`
+```
+
+**Coord broker (FarmShare; section 7).** Start it only after the `finish_first.py` restart with the coord code, and
+only once the Sherlock bridge has beaten. Start order (spec 6.10): deploy `slurm/finish_first.py`, restart its loop
+(the block above), then:
+
+```
+cp slurm/coord_broker.example.json logs/drivers/coord_broker.json     # check the values
+$PY slurm/coord_broker.py init
+setsid nohup $PY slurm/coord_broker.py run >> logs/drivers/coord_broker.out 2>&1 < /dev/null &
+```
+
+The broker offers nothing until finish_first has swept once with the new code and the bridge has beaten.
+
+**With Slurm (FarmShare only)**, also start the keeper, which keeps worker jobs submitted while work is queued:
 
 ```
 setsid nohup slurm/final_keeper.sh >> logs/final_keeper.log 2>&1 < /dev/null &
@@ -163,7 +193,9 @@ $PY $CODE worker --kind cpu --processes 4 --threads 2 --idle-exit-minutes 100000
 ```
 
 The defaults (`--idle-exit-minutes 30`, `--deadline-hours 46`) are for Slurm jobs: outside Slurm a worker would
-stop taking trials after 46 hours, and a 10M fit is only taken with 30 to 36 hours left. A worker uses the first
+stop taking trials after 46 hours. A 10M fit is taken only with enough hours left: `logs/drivers/gpu_10m_hours`
+holds two numbers, `8 13` on FarmShare since Dec 13 (hours a GPU job must have left for a 10M fit at context 15 and 30); without
+the file the defaults are 30 and 36 hours. Copy the file to any machine that runs 10M fits. A worker uses the first
 visible GPU; for several GPUs start one per GPU with `CUDA_VISIBLE_DEVICES`.
 
 Check on it: `$PY $CODE status` (queue and registry), `slurm/final_status.sh`, the driver logs in `logs/drivers/`.
@@ -179,13 +211,21 @@ TLS-Year22 and QUIC22, at contexts 15 and 30, with a learning-rate search per se
 random-window splits x seeds 42-44) and a with-XGBoost arm per setting.
 
 - **Done:** context 15 completely (all settings up to 1M and their with-XGBoost fits). Context 30 up to 1M:
-  177 of 180 settings tuned.
+  **179 of 180** settings tuned.
 - **Running on FarmShare (4 GPU jobs):** the three open context-30 1M settings: QUIC GDNTETCN, CC25 GDNTETCN,
   CC25 causal GDNTETCN.
-- **Queued behind them:** the first 10M stage: GDN on TLS-Year22 at contexts 15 and 30 (90 fits, estimated at
-  10 to 25 hours per fit, not yet measured).
-- **Held until the network fits are done:** 414 with-XGBoost fits at context 30.
-- **Paused:** every other 10M setting, and all of CC25 at 10M.
+- **10M stage 3 (since Dec 13): twelve settings** (GDN, iGDNTE and causal iGDNTE on TLS-Year22 and QUIC22, contexts 15 and 30),
+  GPU only, at training **length 16** (`FINAL_LENGTH[10M] = 16`; it was 8 until Dec 13). A context-15 fit takes **about 4.6
+  hours on an L40S** (measured at length 16; context 30 not measured yet). The length-8 10M fits were archived
+  (`slurm/final_10m_length_archive.py`, dry run unless `--apply`) and their queue entries removed; no length-8 10M fit runs.
+- **10M hybrids start one step below their own tuned 1M rate** (Dec 13, `FINAL_10M_HYBRID_OWN_START = True`): each part of a
+  10M hybrid starts a grid step (a third) below the same hybrid's 1M rate for that part; the Nov 20 rule applies when the 1M
+  decision is missing.
+- **CPU-class with-XGBoost fits run now** (since Dec 13, ranked TLS/QUIC 950-973, then CC25 975-998); only their
+  GPU-class entries are held until no network fit is queued or running.
+- **Order: TLS and QUIC before CC25** at every budget, 10M included (TLS/QUIC 10M ranks 960-968, ahead of CC25 1M
+  context 30 at 970-989).
+- **Paused:** all of CC25 at 10M (not in stage 3).
 
 Standing decisions (the user's; do not change them without asking):
 
@@ -193,10 +233,10 @@ Standing decisions (the user's; do not change them without asking):
 |---|---|
 | Learning rates | every rate is 0.01 x 3^n; the code refuses anything else |
 | Fits per point | 15: random-window splits 0-4 x seeds 42-44; selection on validation only |
-| With-XGBoost arms | run at the very end; 75% network / 25% tree nodes; none at 10K on TLS and QUIC |
+| With-XGBoost arms | GPU-class entries at the very end; CPU-class entries run now (Dec 13); 75% network / 25% tree nodes; none at 10K on TLS and QUIC; Sherlock gets none (Dec 13: network fits only) |
 | Tuned hybrids | stay closed; do not restore the set-aside `queue_reopened_*` or `queue_diagonal_*` entries |
 | Hybrids not yet decided | search one part at a time |
-| 10M | only GDN, iGDNTE and causal iGDNTE, on TLS and QUIC, in stages, GPU only; ask before stage 2 |
+| 10M | only GDN, iGDNTE and causal iGDNTE, on TLS and QUIC, GPU only; stage 3 (all twelve) since Dec 13, training length 16 |
 | Running fits | are not cancelled; no benchmark jobs without the user's word |
 | Evaluation | TLS and QUIC on 1M windows; CC25 1M fits stop early; `TETCN_GDN` unset |
 | Order at context 30 | TLS and QUIC before CC25 |
@@ -210,19 +250,77 @@ What runs is steered by constants in `parts/p10_studies.py` (`FINAL_PAUSED_BUDGE
 The full dated log of the experiments (`final_experiments.md`: every decision with its date, incidents, and how
 each was resolved) is kept on FarmShare at `~/tetcn/final_experiments.md` and is not in this repository.
 
-## 7. Two sites
+## 7. Another cluster (pull model)
 
-The clean split is **by dataset**: stop that dataset's driver on the site that gives it up, and move its entries
-out of `queue/` (and out of the paused-XGBoost queue folder) there, or its workers keep running them. Workers
-serve the whole queue of their run folder whatever the study.
+FarmShare is the only planner. Another cluster (Sherlock) runs single fits that FarmShare offers, and nothing else.
+The two talk through the `coord` branch of this repository on GitHub (`remote_url` and `branch` in the configs):
 
-To hand results back to the other site, with one owner per dataset:
+- **The broker** (`slurm/coord_broker.py`, on FarmShare) takes a fit out of FarmShare's queue, so no local worker
+  can start it: it moves the fit's queue entries into `coord/hidden/<id>/`, leaves a `<prio>_remote_<id>.json`
+  marker in `queue/`, and gives the claim a modification time 7 days ahead. It offers the fit on GitHub only when
+  the bridge is alive and finish_first has swept with the coord code. It imports the result when it arrives, or
+  restores the fit to FarmShare (a give-back, a revoke, or silence for 12 hours).
+- **The bridge** (`slurm/coord_bridge.py`, on the other cluster) claims the offers it can run, queues them in its
+  own run folder with `T.enqueue`, lets the ordinary workers run them, and pushes the scrubbed result, log and
+  history back. It pushes give-backs for fits that ran out of memory, failed, or never started.
+- **Layout** of the coord branch (spec section 3): `pool/`, `claims/`, `results/`, `giveback/`, `done/`,
+  `revoked/`, `broker/`, `sites/`. `mail/` is a human mailbox that the code never reads or changes.
+- **Privacy**: results are rebuilt from an allowlist; logs are scrubbed; every push passes a path, identity and
+  content check; commits use the noreply identity. No pushed file holds a path, user name or host name.
 
-1. copy the new `trials/<id[:2]>/<id>/` folders, without the `queued` markers;
-2. replace `studies/final_<dataset>/` with the owner's copy;
-3. append the owner's new `registry.jsonl` lines (the registry feeds only `status` and time estimates).
+**Remote setup** (run on the other cluster; spec 7.10):
+1. Clone the code (`--single-branch --branch main`), build the environment, and pass `tests/run_all.sh`
+   (`RESULT: EQUIVALENT`) and `tests/check_data.py`.
+2. Add a deploy key WITH write access (GitHub's default for a new deploy key is read-only: every push then fails, and
+   the bridge logs `cannot push to GitHub`).
+3. Create the run folders: `mkdir -p $TETCN_RUNS/{queue,claims,workers,coord_bridge}`.
+4. Write the bridge config to `$TETCN_RUNS/coord_bridge/config.json` (the default path of `coord_bridge.py`; pass
+   `--config` for another), starting from `slurm/coord_bridge.example.json`. Set the ssh command (the key from step 2),
+   the datasets and kinds, and the slots: either `slots_command` (a command that prints the free GPU slots and then the
+   free CPU slots, e.g. `echo 2 4`) or `gpu_slots` and `cpu_slots` above 0. The example has zero slots: a bridge with
+   zero slots never claims, and the broker then offers it nothing.
+5. `$PY slurm/coord_bridge.py init`, then `$PY slurm/coord_bridge.py run --once`, and check `sites/sherlock.json` on
+   GitHub.
+6. Submit `slurm/coord_bridge.sbatch` (`COORD_BRIDGE_SBATCH_ARGS` sets the partition), and start the site's own
+   worker submitter. Each Slurm job runs the bridge for at most 2 days, so it may be absent for hours between jobs;
+   its fits keep running meanwhile. No driver, finish_first or keeper that queues work runs on the remote site.
 
-If both sites hold a result for the same id, keep the one the owner's decisions were made from.
+**Start and stop (FarmShare)**: the broker runs as in section 5, and it must be restarted after every reboot of the
+login node (add it to the keeper). While it is down, the fits it has hidden cannot run anywhere. Commands:
+`$PY slurm/coord_broker.py stop-offering` stops new offers, withdraws unclaimed offers, and returns the fits that were
+hidden but never offered to FarmShare at once; `resume-offering` undoes the stop. `revoke ID [--force]` returns one fit
+(`--force` also one that a bridge claimed, which may run twice). `recall [--force]` returns every unclaimed fit (with
+`--force`, claimed ones too, which may run twice).
+
+To stop the broker process for a long or permanent stop, in this order:
+1. `stop-offering`; for a stop of more than 5 days, also `recall --force`.
+2. Wait until `$PY slurm/coord_broker.py status` prints `fits held by this broker (...): 0`. That count is the journals in
+   hiding, hidden, confirmed, offered, claimed or revoke_wanted. A claimed fit stays counted until its bridge returns it
+   or it is revoked, so use `recall --force` for it and do not wait on a bridge that is down.
+3. Only then kill the broker. A broker down for more than 7 days lets its claims look stale.
+
+**Stop and resume (other cluster)**: `touch $TETCN_RUNS/coord_bridge/stop` stops new claims; the bridge keeps
+pushing results and heartbeats. `rm` it to resume.
+
+**Status**: `$PY slurm/coord_broker.py status` lists the journal states, the stop flag and the last events
+(`$TETCN_RUNS/coord/events.jsonl`) and the count of fits it holds (the stop check in section 7). `$PY slurm/coord_bridge.py
+status` lists the phases of its own fits. Each pass also logs a `status` line; three failed fetches or pushes in a row,
+or a push that has failed for 30 minutes, log an `ERROR` line. A fit is `hiding`, `hidden` (waiting for the 120 s confirmation), `confirmed`,
+`offered`, `claimed`, `imported`, `restored` (back on FarmShare) or `finished` (closed).
+
+**What to know about the results**
+- Sherlock gets **network fits only** (since Dec 13; the broker's per-site `arms` list, default `["network"]`): no
+  with-XGBoost fits, CPU or GPU. The broker checks the list at startup: a name other than `network` or `with_xgboost`, or a
+  value that is not a list, refuses the start (`FATAL`). Fits of 1M and below only (the broker's `max_budget`), and GPU fits whose estimate plus 4 GB
+  fits its largest GPU. CPU network fits are offered too.
+- Imported results carry `site` in `result.json` and in their `registry.jsonl` line.
+- Remote fits have no `predictions.npz` or `checkpoint.pt` on FarmShare, so `slurm/rescore_eval.py` and stacking
+  skip them.
+- Results from other GPUs differ in the last digits, which can change a driver decision compared with an
+  all-FarmShare run.
+- Coordination can move to a separate private repository by changing `remote_url` (spec 13.3): the coord history
+  keeps every result, and the deploy key has write access to every branch. Add a ruleset that blocks force-push and
+  deletion on `coord`.
 
 ## 8. Known problems in the code (not changed here)
 
@@ -249,3 +347,5 @@ recorded numbers, so they were left as they are for the user to decide. Know the
 8. `result.json` records `receptive_field: null` for final-study models with a TCN. Nothing reads the field.
 9. TLS-Year22 flow start times are whole hours, so the 10-minute gap before validation removes nothing and the
    time-block splits drop more than half the windows. The final study uses random-window splits only.
+10. **Fits out on the other cluster** show as running in `tetcn.py status` and on the pages: the broker's claim
+    carries a future modification time, and `queue/` holds a `<prio>_remote_<id>.json` marker.
