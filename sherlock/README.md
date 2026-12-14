@@ -36,6 +36,16 @@ Branch `remote/sherlock-setup`; not for `main` unless FarmShare merges it.
 - `tests/run_all.sh` (job 55779865) never ran: the image had no `git`. The images now install `git` and
   `openssh-client` (also needed by the coord bridge); `sherlock/tests.sbatch` runs the suite with `TMPDIR` on `/tmp`.
 
+## Setup checks passed (2026-12-14, 13:30 PST)
+
+- Image rebuilt without proot (job 55857737): `apptainer build` runs mksquashfs under `proot -S /`, which segfaults
+  (exit 139) on this image on every node type tried; mksquashfs run directly succeeds. `build_container.sbatch` now
+  builds a sandbox, squashes it with `-all-root` and assembles the SIF with `apptainer sif`.
+- `tests/run_all.sh` on `main` `2ef1c65` (job 55857738): `RESULT: EQUIVALENT (layers 1,2,3,4,5)`, 101 passed,
+  1 skipped (live run directory not readable here), `ok: 2094 coord checks`.
+- `tests/check_data.py` (job 55857739): 147 of 191 entries equal, 0 different, 44 absent, 0 needed. tls_year22 and
+  quic22 `X.npy`/`y.npy` are byte-identical to FarmShare's; cc25 `X.npy` differs in last bits (accepted, coord 0008).
+
 ## How Sherlock differs from FarmShare
 
 - **Python:** Sherlock's glibc (2.17) is too old for the torch 2.14.1 / numpy 2.5.4 wheels, and its modules stop at
