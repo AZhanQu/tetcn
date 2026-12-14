@@ -1,0 +1,14 @@
+{
+ "allowed_builds": [
+  "90f052e8fe3f46e7fb19715393dfa10610c1ab23da2aaecfdfec477b64dedf34",
+  "7cf8082a2d0eb8a462a16b8db854baef7ea9e3fabac5ba845717944e11faf769",
+  "f6c6ad0f2656a57721f4a0a5e053479c138b2349d821b59f4a17a0316574bd96"
+ ],
+ "data_fixture_sha256": "524dfa0d6ff4cc67a05b40b320cc1c319cb8b6b14bf3b67346e596b241c0eccf",
+ "schema": 1,
+ "sites": {
+  "sherlock": {
+   "max_budget": 1000000
+  }
+ }
+}
