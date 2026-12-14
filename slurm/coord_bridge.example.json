@@ -1,0 +1,11 @@
+{"site": "sherlock", "runs_root": "/PATH/TO/SITE/RUNS", "data_root": "/PATH/TO/SITE/DATA",
+ "remote_url": "git@github.com:AZhanQu/tetcn.git", "branch": "coord",
+ "clone_dir": "/PATH/TO/SITE/RUNS/coord_bridge/clone",
+ "ssh_command": "ssh -i /PATH/TO/DEPLOY/KEY -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4",
+ "git_timeout_seconds": 180, "git_user_name": "AZhanQu", "git_user_email": "AZhanQu@users.noreply.github.com",
+ "pass_seconds": 300, "heartbeat_minutes": 30,
+ "datasets": ["cc25", "tls_year22", "quic22"], "kinds": ["gpu", "cpu"], "max_budget": 1000000,
+ "max_gpu_gb": 24.0, "gpu_job_hours": 48.0, "cpu_job_hours": 48.0,
+ "gpu_slots": 0, "cpu_slots": 0, "slots_command": "",
+ "start_deadline_hours": 6, "max_starts": 3,
+ "private_words": [], "private_patterns": ["\\bsh\\d\\d-\\d\\dn\\d\\d\\b"]}
