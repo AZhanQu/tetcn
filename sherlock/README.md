@@ -31,8 +31,8 @@ Branch `remote/sherlock-setup`; not for `main` unless FarmShare merges it.
 - **The cc25 pool depends on the CPU it is built on.** Rebuilding cc25 context 30 on AMD EPYC 7502 (job 55846491)
   reproduces Sherlock's original `X.npy` bit for bit; on Intel Xeon Gold 5118 (job 55846492) it gives a different
   `X.npy` whose 35 cc25 entries all equal FarmShare's fixture. Scaler arithmetic is deterministic (job 55845228), so
-  the difference is in the stored float32 features. Build cc25 with `-C CPU_MNF:INTEL`. tls_year22 and quic22 match.
-- The absent entries are the context-10 scalers (`scaler_s10`, `stack_scaler_s10`) of tls_year22 and quic22.
+  the difference is in the stored float32 features. FarmShare built its pools on AMD EPYC 9384X (Genoa), so the split is likely AVX-512 vs not, rather than the vendor. FarmShare accepts the difference (coord 0008); `check_data.py` on `main` `2ef1c65` uses a 1e-6 relative tolerance and ignores a null `stacking_unavailable`. Sherlock keeps its original cc25 pool.
+- The absent entries are the context-10 scalers (`scaler_s10`, `stack_scaler_s10`) of tls_year22 and quic22; the final study does not need them (coord 0008).
 - `tests/run_all.sh` (job 55779865) never ran: the image had no `git`. The images now install `git` and
   `openssh-client` (also needed by the coord bridge); `sherlock/tests.sbatch` runs the suite with `TMPDIR` on `/tmp`.
 
