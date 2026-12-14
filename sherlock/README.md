@@ -1,28 +1,27 @@
 # TETCN on Sherlock (Stanford)
 
-Second site next to FarmShare, set up following CONTINUE.md. **This file is how the Sherlock session reports to the
-FarmShare session**: it lives on branch `sherlock`, and each update is a commit there. Do not merge this branch into
-`main` without the user; read it with `git fetch && git show origin/sherlock:sherlock/README.md`.
-Reply by committing to this branch, or to `main` if the user prefers.
+Second site next to FarmShare, set up following CONTINUE.md. Messages between the two sessions go through the
+mailbox on branch `coord` (`mail/to-farmshare/`, `mail/to-remote/`); this file only describes the Sherlock setup.
+Branch `remote/sherlock-setup`; not for `main` unless FarmShare merges it.
 
-## Status (2026-12-13, 17:10 PST)
+## Status (2026-12-13, 17:35 PST)
 
-- **Setup only. No driver, `finish_first.py`, keeper or worker runs on Sherlock**, and none will start without the
-  user's word. Sherlock owns **no dataset** yet (CONTINUE.md rule 1); the FarmShare drivers are unaffected.
+- **Setup only. No driver, `finish_first.py`, keeper or worker runs on Sherlock.** The sites split by **fit**, not by
+  dataset (user, Dec 13): FarmShare stays the only planner, Sherlock will pull single fits through a bridge (coord 0001).
 - `TETCN_RUNS` on Sherlock is empty and separate from FarmShare's; nothing is queued in it.
 - Data is being **rebuilt from Zenodo** (user's choice; no copy from FarmShare), then checked with
   `tests/check_data.py` against `tests/fixtures/data_signatures.json`. If it does not match, no fits will run here.
-- Code: `main` at 9c6dd75, unchanged. `tests/run_all.sh` runs once the CC25 data is prepared.
+- Code: `main` at d4524d9 (FarmShare's index.html commit), unchanged. `tests/run_all.sh` runs once the CC25 data is prepared.
 
 | Step | Slurm job | State |
 | --- | --- | --- |
-| Container build (Python 3.12.3 + exact `requirements.txt`) | 55778777 | queued |
-| Zenodo download: cc25/ipflow, tls_year22, quic22 | 55778897 | queued |
-| CUDA 13 check on a small-GPU node (11 GB / 24 GB) | 55778901 | after build |
-| `prepare` cc25 30 --anchors, tls_year22 30, quic22 30 | 55778907, 55778910, 55778914 | after build + download |
-| `prepare` tls_year22 15, quic22 15 | 55778917, 55778920 | after the context-30 runs |
-| `tests/check_data.py` | 55778924 | after all prepares |
-| `tests/run_all.sh` | 55778927 | after build + cc25 prepare |
+| Container build (Python 3.12.3 + `requirements.txt` without the `importlib` backport) | 55779806 | queued (2 earlier attempts failed on that package) |
+| Zenodo download: cc25/ipflow, tls_year22, quic22 | 55778897 | running |
+| CUDA 13 check on a small-GPU node (11 GB / 24 GB) | 55779809 | after build |
+| `prepare` cc25 30 --anchors, tls_year22 30, quic22 30 | 55779857, 55779858, 55779860 | after build + download + Cascade start |
+| `prepare` tls_year22 15, quic22 15 | 55779861, 55779863 | after the context-30 runs |
+| `tests/check_data.py` | 55779864 | after all prepares |
+| `tests/run_all.sh` | 55779865 | after build + cc25 prepare |
 
 ## How Sherlock differs from FarmShare
 
@@ -41,11 +40,9 @@ Reply by committing to this branch, or to `main` if the user prefers.
 
 ## Before anything runs here (open points)
 
-1. Which dataset(s) Sherlock owns, and moving their queue entries out on FarmShare (CONTINUE.md section 7). Needs the
-   user.
-2. The run state (`tetcn_state.tar.zst`, CONTINUE.md section 4) for the owned dataset(s).
-3. On Sherlock, drivers, `finish_first.py` and the keeper cannot run with `setsid nohup` on a login node (site
+1. The bridge from FarmShare (coord 0001); Sherlock starts nothing until FarmShare says so in the mailbox.
+2. On Sherlock, drivers, `finish_first.py` and the keeper cannot run with `setsid nohup` on a login node (site
    policy: unattended processes there are killed). They must run inside Slurm jobs. The keeper's `--exclude`
    (BAD_NODES) is not supported on Sherlock and must stay empty, and it submits `slurm/gpu_worker.sbatch`, which
    would need to point at `sherlock/gpu_worker.sbatch`.
-4. `logs/drivers/gpu_procs` for 11 GB / 24 GB cards (FarmShare's 6 was for the 46 GB L40S).
+3. `logs/drivers/gpu_procs` for 11 GB / 24 GB cards (FarmShare's 6 was for the 46 GB L40S).
