@@ -1,0 +1,21 @@
+Bootstrap: docker
+From: python:3.12.3-slim-bookworm
+
+%files
+    requirements.txt /opt/requirements.txt
+
+%post
+    apt-get update && apt-get install -y --no-install-recommends xz-utils pigz unzip zstd procps && rm -rf /var/lib/apt/lists/*
+    pip install --no-cache-dir setuptools==84.2.1 wheel
+    # importlib==1.0.4 is a Python 2 backport: its source folder shadows the stdlib importlib, so its setup.py cannot run,
+    # and on Python 3 the stdlib module wins anyway. Everything else is the exact freeze; --no-deps keeps pip from re-adding it.
+    # GPU variant: Sherlock's GPU driver (550, CUDA 12.4) cannot run the cu130 build, so torch 2.14.1 comes from the cu126
+    # index with its own CUDA 12 libraries; every other package is the exact freeze (minus the importlib backport).
+    grep -vE "^(importlib|torch|triton|nvidia-[^=]*|cuda-bindings|cuda-pathfinder|cuda-toolkit)==" /opt/requirements.txt > /opt/requirements.sherlock.txt
+    pip install --no-cache-dir --no-deps -r /opt/requirements.sherlock.txt
+    pip install --no-cache-dir torch==2.14.1 --index-url https://download.pytorch.org/whl/cu126
+    pip check || true
+    python -c "import torch, numpy, xgboost, sklearn, pandas; print(torch.__version__, numpy.__version__, xgboost.__version__)"
+
+%environment
+    export PYTHONNOUSERSITE=1
