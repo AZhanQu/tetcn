@@ -23,6 +23,19 @@ Branch `remote/sherlock-setup`; not for `main` unless FarmShare merges it.
 | `tests/check_data.py` | 55779864 | after all prepares |
 | `tests/run_all.sh` | 55779865 | after build + cc25 prepare |
 
+## Data check findings (2026-12-14)
+
+- `tests/check_data.py` (job 55779864) failed: 55 different, 44 absent. Split `info.json` files differ only by the
+  key `stacking_unavailable: null`, which the current code writes and the fixture (built before fd77605) lacks; the
+  split signatures and sizes are equal.
+- **The cc25 pool depends on the CPU it is built on.** Rebuilding cc25 context 30 on AMD EPYC 7502 (job 55846491)
+  reproduces Sherlock's original `X.npy` bit for bit; on Intel Xeon Gold 5118 (job 55846492) it gives a different
+  `X.npy` whose 35 cc25 entries all equal FarmShare's fixture. Scaler arithmetic is deterministic (job 55845228), so
+  the difference is in the stored float32 features. Build cc25 with `-C CPU_MNF:INTEL`. tls_year22 and quic22 match.
+- The absent entries are the context-10 scalers (`scaler_s10`, `stack_scaler_s10`) of tls_year22 and quic22.
+- `tests/run_all.sh` (job 55779865) never ran: the image had no `git`. The images now install `git` and
+  `openssh-client` (also needed by the coord bridge); `sherlock/tests.sbatch` runs the suite with `TMPDIR` on `/tmp`.
+
 ## How Sherlock differs from FarmShare
 
 - **Python:** Sherlock's glibc (2.17) is too old for the torch 2.14.1 / numpy 2.5.4 wheels, and its modules stop at

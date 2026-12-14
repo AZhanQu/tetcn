@@ -5,7 +5,7 @@ From: python:3.12.3-slim-bookworm
     requirements.txt /opt/requirements.txt
 
 %post
-    apt-get update && apt-get install -y --no-install-recommends xz-utils pigz unzip zstd procps && rm -rf /var/lib/apt/lists/*
+    apt-get update && apt-get install -y --no-install-recommends xz-utils pigz unzip zstd procps git openssh-client && rm -rf /var/lib/apt/lists/*
     pip install --no-cache-dir setuptools==84.2.1 wheel
     # importlib==1.0.4 is a Python 2 backport: its source folder shadows the stdlib importlib, so its setup.py cannot run,
     # and on Python 3 the stdlib module wins anyway. Everything else is the exact freeze; --no-deps keeps pip from re-adding it.
