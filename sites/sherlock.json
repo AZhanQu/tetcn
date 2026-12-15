@@ -1,0 +1,69 @@
+{
+ "accepting": true,
+ "active": {
+  "cpu": 0,
+  "gpu": 0
+ },
+ "beat": 1,
+ "bridge_instance": "3456b97738e4497296b02da0ef87c964",
+ "check_data_ok": true,
+ "classes": {
+  "cpu": [
+   "cpuv4",
+   "cpuv5",
+   "cpuv6",
+   "cpuv7",
+   "cpuv8",
+   "cpuv9",
+   "cpuv10",
+   "cpuv11",
+   "cpuv12",
+   "cpuv13",
+   "cpu",
+   "cpuv2",
+   "any",
+   "anyv2",
+   "anyv3",
+   "gpu",
+   "gpuv2",
+   "gpuv3"
+  ],
+  "gpu": [
+   "gpuv4",
+   "gpuv5",
+   "gpuv6",
+   "gpuv7",
+   "gpuv8",
+   "gpuv9",
+   "gpuv10",
+   "gpuv11",
+   "gpuv12",
+   "gpuv13",
+   "gpuonly",
+   "gpu",
+   "gpuv2",
+   "gpuv3",
+   "any",
+   "anyv2",
+   "anyv3"
+  ]
+ },
+ "code_sha256": "90f052e8fe3f46e7fb19715393dfa10610c1ab23da2aaecfdfec477b64dedf34",
+ "cpu_job_hours": 48.0,
+ "cpu_slots": 0,
+ "data_fixture_sha256": "524dfa0d6ff4cc67a05b40b320cc1c319cb8b6b14bf3b67346e596b241c0eccf",
+ "datasets": [
+  "cc25",
+  "tls_year22",
+  "quic22"
+ ],
+ "gpu_job_hours": 48.0,
+ "gpu_slots": 0,
+ "kinds": [
+  "cpu"
+ ],
+ "max_budget": 1000000,
+ "max_gpu_gb": 24.0,
+ "schema": 1,
+ "site": "sherlock"
+}
