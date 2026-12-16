@@ -1,0 +1,77 @@
+{
+ "broker_instance": "b811b801a60b4fef96d787031797dd74",
+ "budget": 10000000,
+ "class": "gpuv7",
+ "context": 15,
+ "cpu_hours": 3360.0,
+ "dataset": "quic22",
+ "gpu_need_gb": 8.88,
+ "id": "0b37878b1c8385b6a62cd9ee",
+ "kind": "gpu",
+ "offer_seq": 1,
+ "priority": 961,
+ "schema": 1,
+ "site": "sherlock",
+ "spec": {
+  "data": {
+   "context": 15,
+   "dataset": "quic22",
+   "design": "random_windows",
+   "split_index": 2,
+   "subset": "outer"
+  },
+  "kind": "fit",
+  "model": {
+   "_parameters": 10040497,
+   "dropout": 0.1,
+   "feedforward_dim": 702,
+   "fourier_features": [
+    2
+   ],
+   "num_heads": 4,
+   "repeats": 10,
+   "tcn_blocks": 0,
+   "tcn_dilations": [],
+   "tcn_kernel_size": 3,
+   "tcn_width": 0,
+   "te_layers": 2,
+   "te_width": 176,
+   "variant": "gdn"
+  },
+  "pipeline_version": "tetcn-py-1",
+  "resources": {
+   "cpu_hours": 3360.0,
+   "device": "gpuv7"
+  },
+  "seed": 42,
+  "tags": {
+   "arm": "network",
+   "budget": 10000000,
+   "context": 15,
+   "design": "random_windows",
+   "lr_exponents": [
+    1
+   ],
+   "seed": 42,
+   "split": 2,
+   "stage": "final",
+   "variant": "gdn"
+  },
+  "train": {
+   "batch_size": 128,
+   "epoch_samples": 131072,
+   "epoch_val_max": 50000,
+   "epochs": 120,
+   "gradient_clip": 1.0,
+   "learning_rates": {
+    "all": 0.003333
+   },
+   "micro_batch": 128,
+   "min_delta": 0.0001,
+   "monitor": "loss",
+   "schedule": "warmup_linear",
+   "warmup_epochs": 1,
+   "weight_decay": 0.0001
+  }
+ }
+}
