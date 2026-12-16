@@ -4,7 +4,7 @@
   "cpu": 0,
   "gpu": 0
  },
- "beat": 1,
+ "beat": 2,
  "bridge_instance": "3456b97738e4497296b02da0ef87c964",
  "check_data_ok": true,
  "classes": {
@@ -58,12 +58,12 @@
   "quic22"
  ],
  "gpu_job_hours": 48.0,
- "gpu_slots": 0,
+ "gpu_slots": 4,
  "kinds": [
-  "cpu"
+  "gpu"
  ],
  "max_budget": 1000000,
- "max_gpu_gb": 24.0,
+ "max_gpu_gb": 11.0,
  "schema": 1,
  "site": "sherlock"
 }
