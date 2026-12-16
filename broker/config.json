@@ -8,7 +8,7 @@
  "schema": 1,
  "sites": {
   "sherlock": {
-   "max_budget": 1000000
+   "max_budget": 10000000
   }
  }
 }
