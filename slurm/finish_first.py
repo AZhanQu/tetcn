@@ -22,6 +22,25 @@ priority = 300 per budget step + 150 at context 30 + min(149, 21 * log10(1 + min
 The sweep also moves aside (to <runs>/queue_offgrid_20261122) every queue entry of a fit that the re-grid archived, so an
 archived fit is never started again (one that is running needs no entry to finish).
 Dec 13 (coord): queue entries of class `remote` belong to fits running on another cluster; they count as running work and are never renamed, held or moved.
+Dec 15 (rotation; user, Dec 15 2026: "Use your judgement and do what needs to be done to start the work"): the six TLS/QUIC
+10M context-15 settings (GDN, iGDNTE+TE, causal iGDNTE+TE; see rotates) take turns on the GPUs. Before, all six sat at one
+priority (967), and a GPU worker sorts equal priorities by file name, so every hybrid entry (967_gpuv12_...) came before
+every GDN entry (967_gpuv7_...): GDN context 15 got no start from Dec 13 9:10 PM PST on, while hybrids got 171. Now each waiting
+fit of such a setting gets a place: running[setting] - base + k, where k is the fit's index among its setting's waiting fits
+(by id, from 0), running[setting] counts its fits with a fresh claim or a `remote` marker, and base is the smallest running
+count over the rotating settings that have a waiting fit. The waiting fits of all six settings are then put in one order:
+by place, then the setting with more waiting fits first (it has started fewer fits), then by setting and id. A fit ranks
+961 + min(6, its position in that order), so the first six positions are 961 to 966 and the rest share 967. Consequences:
+- the least-run setting's first waiting fit is at position 0 (961), and ties at equal running counts go to the setting
+  with more waiting fits, so the six settings take turns even when most of them have run the same number of fits (a
+  name-order tie-break would give the hybrids every tie, and GDN would get almost no starts);
+- a sweep with no start or finish since the last one renames nothing; a start or a finish moves the places of its
+  setting's waiting fits, so it renames at most a few entries (the test prints the counts); a start that lifts the
+  smallest running count moves every rotating setting's places by one;
+- a claimed, finished or `remote` entry keeps its name and is never renamed;
+- positions from 6 on share 967 and use the old file-name order (hybrids, 967_gpuv12_, before GDN, 967_gpuv7_); a worker
+  reaches them only after six starts in one window.
+Context 30 (968) still waits behind all of context 15; CC25, 1M, with-XGBoost and CPU are unchanged.
 Run on a login node: setsid nohup .venv/bin/python slurm/finish_first.py --loop 600 >> logs/drivers/finish_first.out 2>&1 &"""
 import collections
 import json
@@ -120,11 +139,19 @@ def remote_journal_ids(coord):
     return found
 
 
-def priority_of(cls, setting, minutes):
+def rotates(setting):
+    """Dec 15 (rotation): a TLS/QUIC 10M network setting at context 15 (the six settings of FINAL_10M_ACTIVE at context 15).
+    Its waiting fits take turns (priority_of, position)."""
+    return setting[2] == TENM_BUDGET and setting[4] == "network" and setting[0] in GPU_FIRST_DATASETS and setting[3] == 15
+
+
+def priority_of(cls, setting, minutes, position=None):
     """Queue priority of an entry whose setting has `minutes` of estimated work left.
     CPU classes: budget (10K, 100K, 1M), then context 15 before 30, then least work left.
     GPU classes: the position of (budget, context) in GPU_ORDER, then least work left.
-    Only the order of waiting fits changes; nothing running is cancelled (user, Nov 23: "Please do not cancel any runs")."""
+    Only the order of waiting fits changes; nothing running is cancelled (user, Nov 23: "Please do not cancel any runs").
+    `position` (Dec 15, rotation) is the position of a waiting fit in the order of all rotating waiting fits (see sweep); it is
+    used only for a setting that rotates()."""
     work = min(149, int(21 * math.log10(1 + minutes)))
     if setting[2] == TENM_BUDGET and setting[4] == "network":
         # Dec 3 (user, Dec 3 2026): 10M network fits after every 1M context-30 GPU fit (950-989) and before the with-XGBoost
@@ -136,6 +163,11 @@ def priority_of(cls, setting, minutes):
         # one 10M fit (final_cpu_minutes: 12,600 -> 25,200 minutes; x 8 below). The band stays 960-968 in every queue state
         # (test_finish_first_10m). Checked on the Dec 13 builds: a 10M setting with 3 or 4 fits waiting moves one step later
         # (e.g. TLS GDN context 15: 966 -> 967); from 5 fits on, the priority equals the length-8 one.
+        if position is not None and rotates(setting):
+            # Dec 15 (rotation; user, Dec 15 2026). A waiting fit ranks 961 + min(6, position): its position among all rotating
+            # waiting fits, in the order sweep computes (see the module docstring). Work left is not used here. Ranks 961-967
+            # stay inside the 960-968 band of the rule below.
+            return 961 + min(6, position)
         if setting[0] in GPU_FIRST_DATASETS:
             return 960 + min(7, work // 17) + (1 if setting[3] == 30 else 0)
         return 990 + min(7, work // 17) + (1 if setting[3] == 30 else 0)
@@ -343,6 +375,7 @@ def _sweep(coord):
             (remote_entries if parts[1] == "remote" else entries).append((entry, parts[0], parts[1], parts[2], identifier, setting))
     now, remaining, counted = time.time(), collections.Counter(), set()
     archived, aside, kept, paused, lowered = archived_ids(), 0, [], 0, 0
+    turn_running, turn_waiting = collections.Counter(), collections.defaultdict(list)  # Dec 15 (rotation): per rotating setting.
     # Nov 26 (~9:10 PM PST): CPU-class with-XGBoost and context-30 entries are no longer held (user: "start CPUs on the XGBoost
     # arms and then the context 30 fits"); held copies of them go back to the queue every sweep. GPU-class ones stay held.
     live_ids = {item[4] for item in entries if item[2].startswith("gpu")}  # Fits with a GPU entry in queue/ already.
@@ -454,6 +487,11 @@ def _sweep(coord):
         dataset, name, budget, _, _ = setting
         minutes = T.final_cpu_minutes(name, budget) * (1 if dataset == "cc25" else 8)
         remaining[setting] += minutes * (0.5 if running else 1.0)
+        if rotates(setting):  # Dec 15 (rotation): a waiting fit takes a place in its setting; a running one (or one on another cluster) does not.
+            if running or identifier in remote_ids:
+                turn_running[setting] += 1
+            else:
+                turn_waiting[setting].append(identifier)
         if not running:
             try:
                 lowered += lower_estimate(identifier, setting)
@@ -466,9 +504,21 @@ def _sweep(coord):
         dataset, name, budget, _, _ = setting
         minutes = T.final_cpu_minutes(name, budget) * (1 if dataset == "cc25" else 8)
         remaining[setting] += minutes * 0.5
+        if rotates(setting):  # Dec 15 (rotation): a fit on another cluster is one of its setting's running fits.
+            turn_running[setting] += 1
+    # Dec 15 (rotation): a waiting fit of a rotating setting has place = its setting's running count - the smallest running count over
+    # the rotating settings with waiting fits + its index among the setting's waiting fits (by id). All waiting fits of the rotating
+    # settings are then put in one order: by place, the setting with more waiting fits first (it has started fewer), then setting and
+    # id. The position in that order is what priority_of ranks (961 + min(6, position)); see the module docstring.
+    base = min((turn_running[s] for s in turn_waiting if turn_waiting[s]), default=0)
+    ordered = sorted((turn_running[s] - base + number, -len(waiting), s, identifier)
+                     for s, waiting in turn_waiting.items() for number, identifier in enumerate(sorted(waiting)))
+    place = {identifier: position for position, (_, _, _, identifier) in enumerate(ordered)}
     moved = 0
     for entry, old, cls, rest, identifier, setting in entries:
-        new = priority_of(cls, setting, remaining[setting])
+        if rotates(setting) and identifier not in place:
+            continue  # Dec 15 (rotation): claimed, finished or on another cluster: the entry keeps its name (never renamed mid-claim).
+        new = priority_of(cls, setting, remaining[setting], place.get(identifier))
         if int(old) == new:
             continue
         target = queue / f"{new:03d}_{cls}_{rest}"
@@ -483,8 +533,10 @@ def _sweep(coord):
                 marker.write_text(target.name)
         except FileNotFoundError:
             pass
-    first = sorted((priority_of("gpuv7", s, m), s[:4], round(m)) for s, m in remaining.items())[:4]
-    print(time.strftime("%F %T"), f"{len(entries)} entries, {len(remaining)} settings, {moved} renamed, {aside} archived entries moved aside, {paused} paused-context entries moved aside, {lowered} CPU-time estimates lowered, {held} with-XGBoost entries held back; first: {first}", flush=True)
+    first = sorted((priority_of("gpuv7", s, m, 0 if turn_waiting.get(s) else None), s[:4], round(m)) for s, m in remaining.items())[:4]
+    # Dec 15 (rotation): (running, waiting) fits of each rotating setting, for the log only.
+    turns = {f"{s[0]} {s[1]}": (turn_running[s], len(turn_waiting[s])) for s in sorted(set(turn_running) | set(turn_waiting))}
+    print(time.strftime("%F %T"), f"{len(entries)} entries, {len(remaining)} settings, {moved} renamed, {aside} archived entries moved aside, {paused} paused-context entries moved aside, {lowered} CPU-time estimates lowered, {held} with-XGBoost entries held back; first: {first}; 10M context-15 turns (running, waiting): {turns}", flush=True)
     # Dec 13 (coord): the broker checks that this file changes, which shows finish_first is alive and knows the markers.
     COORD_SWEEPS["n"] += 1
     T.write_json(coord / "finish_first.json", {"coord_aware": 1, "sweeps": COORD_SWEEPS["n"], "pid": os.getpid()})
