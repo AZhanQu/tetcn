@@ -1,9 +1,9 @@
 {
- "beat": 0,
+ "beat": 1,
  "bridge_instance": "3456b97738e4497296b02da0ef87c964",
  "id": "20519c34d73a93f6d5be849f",
  "schema": 1,
  "site": "sherlock",
  "starts": 0,
- "state": "claimed"
+ "state": "queued"
 }
