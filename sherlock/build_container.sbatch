@@ -9,7 +9,7 @@
 # Builds the TETCN container (Python 3.12.3 + exact requirements.txt) into $GROUP_HOME. Submit from ~/TETCN.
 # `apptainer build` runs mksquashfs under proot, which segfaults (exit 139) on this image (jobs 55848730-55856754,
 # Dec 14). So: build a sandbox, squash it with mksquashfs directly (-all-root does what proot is there for), and
-# assemble the SIF with `apptainer sif`. The image is installed only after the freeze, import and git checks pass.
+# assemble the SIF with `apptainer sif`. Dec 15: gcc + libc6-dev added (Triton's runtime C stub; coord 0012). The image is installed only after the freeze, import and git checks pass.
 set -euo pipefail
 cd "$SLURM_SUBMIT_DIR"
 export APPTAINER_TMPDIR=$L_SCRATCH_JOB/tmp APPTAINER_CACHEDIR=$SCRATCH/tetcn/cache/apptainer
@@ -29,5 +29,8 @@ diff <(sort -f requirements.txt) <(sort -f "$L_SCRATCH_JOB/freeze.txt") && echo 
 apptainer exec "$SIF" python -c "import torch, numpy, xgboost, sklearn, pandas; print(torch.__version__, numpy.__version__, xgboost.__version__)"
 apptainer exec "$SIF" git --version
 apptainer exec "$SIF" ssh -V
+# Triton builds a C stub at first GPU use (torch 2.14 routes some eager backward ops through it): needs gcc + Python.h.
+apptainer exec "$SIF" gcc --version | head -1
+apptainer exec "$SIF" python -c "import sysconfig, os; h = os.path.join(sysconfig.get_paths()['include'], 'Python.h'); assert os.path.isfile(h), h; print('Python.h ok')"
 cp "$SIF" "$OUT.tmp" && mv "$OUT.tmp" "$OUT"
 ls -l "$OUT"
