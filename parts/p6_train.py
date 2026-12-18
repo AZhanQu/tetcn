@@ -398,6 +398,15 @@ def _load_finished_training(out_dir, spec):
     return history, saved["state_dict"], int(saved["best_epoch"]), metrics
 
 
+def precision_guard(precision, device_type):
+    """Dec 18: validate train.precision (absent, "fp32" or "bf16"). bf16 needs CUDA: never a silent float32 fallback."""
+    if precision not in (None, "fp32", "bf16"):
+        raise ValueError(f"Unknown precision {precision!r}.")
+    if precision == "bf16" and device_type != "cuda":
+        raise ValueError("bf16 fits run on a GPU only.")
+    return precision
+
+
 def fit_and_evaluate(spec, out_dir, device, log):
     """Train one model as specified, keep the best validation epoch, then evaluate it."""
     import torch
@@ -442,6 +451,21 @@ def fit_and_evaluate(spec, out_dir, device, log):
     if step_scheme not in STEP_WEIGHTS or (step_scheme != "uniform" and not config.per_step):
         raise ValueError(f"Step weighting {step_scheme!r} needs a per-step model and one of {STEP_WEIGHTS}.")
     pad_value = (0.0 - train_feed.mean) / train_feed.scale  # Raw zeros after standardisation: TLS/QUIC padding.
+    # Dec 18 (user, bf16 check): train.precision "bf16" runs the training forward pass under bf16 autocast; the loss,
+    # clipping, the optimizer, validation and the final evaluation stay float32. Absent or "fp32" is the float32 path
+    # every existing spec has always run (no autocast). The field is part of the trial id, so fp32 controls of a
+    # bf16 fit carry their own ids. bf16 fits run on a GPU only: never a silent float32 fallback.
+    precision = precision_guard(train_spec.get("precision"), device.type)
+    if precision is not None and device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+
+    def forward(inputs, per_step):
+        """The model's output (per-step logits or the window logits), float32 whatever the precision."""
+        if precision != "bf16":
+            return model.step_logits(inputs) if per_step else model(inputs)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            output = model.step_logits(inputs) if per_step else model(inputs)
+        return output.float()
 
     def batch_loss(inputs, targets):
         """Window loss, or for per-step models (user, Nov 20) the mean loss over every step, each step carrying its
@@ -449,8 +473,8 @@ def fit_and_evaluate(spec, out_dir, device, log):
         zero-padded at the end, and the steps after its last packet keep the flow's label (the answer after the
         flow ended). Validation and evaluation use the last step's prediction (model(x))."""
         if not config.per_step:
-            return criterion(model(inputs), targets)
-        logits = model.step_logits(inputs)
+            return criterion(forward(inputs, False), targets)
+        logits = forward(inputs, True)
         if step_scheme == "uniform":
             return criterion(logits.reshape(-1, logits.shape[-1]), targets.repeat_interleave(logits.shape[1]))
         losses = nn.functional.cross_entropy(logits.transpose(1, 2), targets[:, None].expand(-1, logits.shape[1]), reduction="none")
@@ -551,6 +575,9 @@ def fit_and_evaluate(spec, out_dir, device, log):
         "anchored": bool(data.get("anchored", False)),
         "evaluations": {},
     }
+    if precision is not None:  # Dec 18: recorded only for specs that name a precision (the bf16 check and its controls).
+        result["precision"] = precision
+        result["peak_gpu_gb"] = torch.cuda.max_memory_allocated() / 2 ** 30 if device.type == "cuda" else None
     if best_state is None:
         result["status_detail"] = "no valid epoch"
         return result

@@ -311,8 +311,10 @@ or a push that has failed for 30 minutes, log an `ERROR` line. A fit is `hiding`
 **What to know about the results**
 - Sherlock gets **network fits only** (since Dec 13; the broker's per-site `arms` list, default `["network"]`): no
   with-XGBoost fits, CPU or GPU. The broker checks the list at startup: a name other than `network` or `with_xgboost`, or a
-  value that is not a list, refuses the start (`FATAL`). Fits of 1M and below only (the broker's `max_budget`), and GPU fits whose estimate plus 4 GB
-  fits its largest GPU. CPU network fits are offered too.
+  value that is not a list, refuses the start (`FATAL`). Fits up to the broker's `max_budget` (1M on Dec 13; 10M since Dec 16), and GPU fits whose estimate plus 4 GB
+  fits its largest GPU. CPU network fits are offered too. No CC25 fits (the Dec 16 2080 Ti check did not match).
+- **Dec 17 2026: Sherlock is switched off** (user cancelled all TETCN jobs there; `coord/no_offers` set and
+  `sites.sherlock.enabled` false in the broker config). It ran no fits. Do not resume offers without the user.
 - Imported results carry `site` in `result.json` and in their `registry.jsonl` line.
 - Remote fits have no `predictions.npz` or `checkpoint.pt` on FarmShare, so `slurm/rescore_eval.py` and stacking
   skip them.

@@ -129,6 +129,10 @@ def collect(dataset):
     decisions = {}
     if (study / "decisions.jsonl").exists():
         decisions = {tuple(d["cell"]): d for d in map(json.loads, open(study / "decisions.jsonl"))}
+    # Dec 18 (user): 10M points stopped after their probe of 5 fits (see final_stop_pass in parts/p10_studies.py), keyed by setting and steps.
+    stopped = {}
+    if (study / "stopped_points.jsonl").exists():
+        stopped = {(tuple(r["cell"]), tuple(r["exponents"])): r for r in map(json.loads, open(study / "stopped_points.jsonl"))}
     # Re-grid (user, Nov 22): settings whose earlier search used a rate off 0.01 x 3^n were archived and are re-run on the
     # grid (slurm/final_regrid.py, kept in tag baseline-live). offgrid_results.json lists them, with the earlier result of
     # those that were tuned.
@@ -145,6 +149,12 @@ def collect(dataset):
                          sd=statistics.pstdev(values) if len(values) > 1 else 0.0,
                          test=statistics.fmean([f[2] for f in finished if f[2] is not None]) if any(f[2] is not None for f in finished) else None,
                          test_sd=statistics.pstdev([f[2] for f in finished if f[2] is not None]) if sum(f[2] is not None for f in finished) > 1 else 0.0)
+        for exponents, point in cell["points"].items():
+            # Dec 18: a stopped point shows its probe's mean and SD, even when its other fits have finished since. It is never
+            # complete, so it is never the best; the fits moved aside are set aside (not waiting).
+            if (key, exponents) in stopped:
+                point.update(stopped=stopped[(key, exponents)], complete=False, mean=stopped[(key, exponents)]["probe_mean"],
+                             sd=stopped[(key, exponents)]["probe_sd"])
         complete = {e: p for e, p in cell["points"].items() if p["complete"]}
         cell["best"] = max(complete, key=lambda e: complete[e]["mean"]) if complete else None
         cell["decision"] = decisions.get(key)
@@ -191,7 +201,7 @@ def collect(dataset):
         context_hold = paused and key[2] in (T.FINAL_PAUSED_CONTEXTS | T.FINAL_CPU_ONLY_CONTEXTS) and key[1] not in T.FINAL_PAUSED_BUDGETS and key[0] not in T.FINAL_PAUSED_MODELS
         if context_hold and settled:
             paused = False
-        cell["note"] = ("Paused: 10M runs only for the settings started so far (GDN, iGDNTE and iGDNcTE on TLS-Year22 and QUIC22 are planned)." if key[1] in T.FINAL_PAUSED_BUDGETS
+        cell["note"] = ("Paused: 10M runs only for the settings started so far (GDN, iGDNTE and iGDNcTE on TLS-Year22 and QUIC22 are being tuned at both contexts)." if key[1] in T.FINAL_PAUSED_BUDGETS
                         else (f"Paused: context {key[2]} runs on CPUs and GPUs, and this setting is still held." if key[2] in T.FINAL_CPU_ONLY_CONTEXTS
                               else f"Paused: context {key[2]} is on hold.") if context_hold else "Paused.")
         cell["status"] = "paused" if paused else ("tuned" if settled else ("searching" if cell["points"] else "waiting"))
@@ -309,6 +319,12 @@ def point_title(cell, exponents, point):
     vals = [f[1] for f in done if f[1] is not None]
     tests = [f[2] for f in done if f[2] is not None]
     lines = [rates, f"fits: {len(done)} of {len(point['fits'])} done"]
+    if point.get("stopped"):  # Dec 18: the probe decides this point, so its 15-fit figures are not shown.
+        record = point["stopped"]
+        lines.append(f"stopped after {len(record['probe_ids'])} fits: probe mean {record['probe_mean']:.4f} (SD {record['probe_sd']:.4f}), "
+                     f"below the limit {record['limit']:.4f}")
+        vals = []
+        tests = []
     if vals:
         lines.append(f"validation F1: {statistics.fmean(vals):.4f} ± {statistics.pstdev(vals):.4f} (range {min(vals):.4f}–{max(vals):.4f})")
     if tests:
@@ -402,9 +418,16 @@ def chart(cell, group, groups, name=None):
         if p["complete"]:
             finished(e, p)
         else:
-            out.append(f'<circle class="open" cx="{x:.1f}" cy="{base - 9}" r="4"/><circle class="hit" cx="{x:.1f}" cy="{base - 9}" r="10" '
+            # Dec 17 (audit): a point with a fit running now gets a dark ring and a "running" label, so it can be told
+            # apart from points that are only queued.
+            run = any(f[0] == "running" for f in p["fits"])
+            out.append(f'<circle class="open{" run" if run else ""}" cx="{x:.1f}" cy="{base - 9}" r="4"/><circle class="hit" cx="{x:.1f}" cy="{base - 9}" r="10" '
                        f'fill="transparent"><title>{point_title(cell, e, p)}</title></circle>')
             out.append(f'<text class="tick" x="{x:.1f}" y="{base - 17}" text-anchor="middle">{p["done"]}/{p["total"]}</text>')
+            if p.get("stopped"):  # Dec 18: stopped after its 5-fit probe; its fits left in the queue are set aside.
+                out.append(f'<text class="tick stoplabel" x="{x:.1f}" y="{base - 27}" text-anchor="middle">stopped</text>')
+            if run:
+                out.append(f'<text class="tick runlabel" x="{x:.1f}" y="{base - 37 if p.get("stopped") else base - 27}" text-anchor="middle">running</text>')
     if best is not None and best not in on_axis:  # The reported best sits off the line: drawn on its own, ringed.
         finished(best, points[best])
     out.append("</svg>")
@@ -515,7 +538,7 @@ def progress(data):
         legend.append('<span class="chip wait">waiting</span> not started yet')
     if any(c["status"] == "paused" for c in cells):
         # Dec 3 (user, Dec 3 2026): "I want to start 10M after context 30 finishes enough to allow GPU spots." 10M runs for three models.
-        legend.append("paused: 10M runs only for the settings started so far; GDN, iGDNTE and iGDNcTE on TLS-Year22 and QUIC22 are planned, and the rest is paused")
+        legend.append("paused: 10M runs only for the settings started so far; GDN, iGDNTE and iGDNcTE on TLS-Year22 and QUIC22 are being tuned at both contexts, and the rest is paused")
         # Dec 2: context 30 runs again; the Nov 24 hold no longer applies.
     left = active - done
     detail = (f"; {left} not tuned yet" + (f" ({reruns} of them re-runs on the 0.01×3ⁿ grid)" if reruns else "")) if left else ""
@@ -664,6 +687,10 @@ def table(data):
     rows = []
     for (name, budget, context), cell in sorted(data["cells"].items(), key=lambda kv: (kv[0][2], ORDER.index(kv[0][0]), kv[0][1])):
         if cell["best"] is None:
+            # Dec 17 (audit): a setting with fits running but no finished rate yet is listed too, with its best left blank.
+            if cell["running_points"]:
+                rows.append(f"<tr><td>{MODEL_NAMES[name]}</td><td>{BUDGET_NAMES[budget]}</td><td>{context}</td><td>{STATUS_WORDS[cell['status']]}</td>"
+                            f"<td>{len(cell['points'])}</td><td>{cell['running_points']}</td><td>none finished yet</td><td></td><td></td></tr>")
             continue
         best = cell["points"][cell["best"]]
         rows.append(f"<tr><td>{MODEL_NAMES[name]}</td><td>{BUDGET_NAMES[budget]}</td><td>{context}</td><td>{STATUS_WORDS[cell['status']]}</td>"
@@ -696,7 +723,7 @@ def page(found=None):
         reruns += sum(1 for c in data["cells"].values() if c.get("rerun") and c["status"] in ("searching", "waiting"))
         # Dec 2: only the 10M budget is paused now (T.FINAL_PAUSED_BUDGETS; context 30 runs again, see collect()).
         # Dec 3 (user, Dec 3 2026): "I want to start 10M after context 30 finishes enough to allow GPU spots." 10M runs for three models.
-        parts = [f'<section data-dataset="{dataset}"><h2>{NAMES[dataset]}</h2><p class="meta">{done} of {active} active settings tuned on the 0.01×3ⁿ grid (10M runs only for the settings started so far; GDN, iGDNTE and iGDNcTE on TLS-Year22 and QUIC22 are planned, and the rest is paused). Fits: '
+        parts = [f'<section data-dataset="{dataset}"><h2>{NAMES[dataset]}</h2><p class="meta">{done} of {active} active settings tuned on the 0.01×3ⁿ grid (10M runs only for the settings started so far; GDN, iGDNTE and iGDNcTE on TLS-Year22 and QUIC22 are being tuned at both contexts, and the rest is paused). Fits: '
                  f'{data["counts"]["ok"]} finished, {data["counts"]["running"]} running, {data["counts"]["queued"]} queued, '
                  f'{data["counts"]["failed"]} failed, {data["counts"]["set aside"]} set aside'
                  + (" (taken out of the queue by a rule or by hand, or cut off when a job was cancelled)" if data["counts"]["set aside"] else "")
@@ -717,7 +744,7 @@ def page(found=None):
     template = (RESULTS / "final_lr_live.template.html").read_text()
     # Dec 2: only the 10M budget is paused now (was: 10M and the context-30 settings not tuned by Nov 24).
     # Dec 3 (user, Dec 3 2026): 10M runs for three models on TLS-Year22 and QUIC22 (see progress()).
-    summary = (f'{tuned} of {total_cells} active settings tuned on the 0.01×3ⁿ grid across the three datasets (10M runs only for the settings started so far; GDN, iGDNTE and iGDNcTE on TLS-Year22 and QUIC22 are planned, and the rest is paused); '
+    summary = (f'{tuned} of {total_cells} active settings tuned on the 0.01×3ⁿ grid across the three datasets (10M runs only for the settings started so far; GDN, iGDNTE and iGDNcTE on TLS-Year22 and QUIC22 are being tuned at both contexts, and the rest is paused); '
                f'{total_cells - tuned} not tuned yet, {reruns} of them re-runs of searches that used another grid. Fits: {totals["ok"]} finished, '
                f'{totals["running"]} running, {totals["queued"]} queued, {totals["failed"]} failed, {totals["set aside"]} set aside.')
     return template.replace("<!--STAMP-->", stamp).replace("<!--SUMMARY-->", summary).replace("<!--SECTIONS-->", "".join(sections))

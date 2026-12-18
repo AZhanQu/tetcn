@@ -98,7 +98,15 @@ def queue_status():
     entries = [p.name for p in os.scandir(queue)] if queue.exists() else []
     counts = pd.Series([name.split("_")[0] + "_" + name.split("_")[1] for name in entries]).value_counts().sort_index()
     claims = list((RUNS_ROOT / "claims").glob("*")) if (RUNS_ROOT / "claims").exists() else []
-    print(f"queued: {len(entries)}  running (claims): {sum(1 for c in claims if '.stale.' not in c.name)}")
+    # Dec 18 (review item): a claim counts as running only if it is fresh, as the pages count them. Claims renamed
+    # to <id>.stale.<hex> are dead and were counted before, so the status showed 298 running when 5 were.
+    now, fresh = time.time(), 0
+    for claim in claims:
+        try:
+            fresh += "." not in claim.name and now - claim.stat().st_mtime < STALE_CLAIM_SECONDS
+        except FileNotFoundError:  # Taken over or renamed while listing.
+            pass
+    print(f"queued: {len(entries)}  running (fresh claims): {fresh}  old claim files: {len(claims) - fresh}")
     print(counts.to_string() if len(counts) else "(queue empty)")
     registry = read_jsonl(RUNS_ROOT / "registry.jsonl")
     if registry:

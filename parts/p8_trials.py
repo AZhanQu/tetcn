@@ -457,10 +457,12 @@ def worker_loop(kind, threads, idle_exit_minutes=30, deadline_hours=46.0):
     # v10 (Nov 20): the softsign step weighting (the causal models' scheme).
     # v11 (Nov 25): the interleaved GDN hybrids (variant "igdnte"); workers started before that code ignore them.
     # v12 (Nov 25, ~6:30 PM PST): the interleaved models' second design (ModelConfig.attnres_final); older workers ignore them.
-    versions = [f"v{n}" for n in range(4, 14)]
-    preferred = {"gpu": ["gpu" + v for v in versions] + ["gpuonly", "gpu", "gpuv2", "gpuv3"],
-                 "cpu": ["cpu" + v for v in versions] + ["cpu", "cpuv2", "any", "anyv2", "anyv3"]}[kind]
-    accepted = preferred + {"gpu": ["any", "anyv2", "anyv3"], "cpu": ["gpu", "gpuv2", "gpuv3"]}[kind]
+    # v14 (Dec 18, user: bf16 check): fits whose train spec names a precision ("bf16" or explicit "fp32"). A worker started
+    # before this code ignores the field and would store a float32 result under a bf16 id, so only GPU workers built
+    # from this code take the class; CPU workers never do.
+    accepted = {"gpu": ("gpuv14", "gpuv13", "gpuv12", "gpuv11", "gpuv10", "gpuv9", "gpuv8", "gpuv7", "gpuv6", "gpuv5", "gpuv4", "gpu", "any", "gpuv2", "anyv2", "gpuv3", "anyv3", "gpuonly"),
+                "cpu": ("cpuv13", "cpuv12", "cpuv11", "cpuv10", "cpuv9", "cpuv8", "cpuv7", "cpuv6", "cpuv5", "cpuv4", "cpu", "cpuv2", "any", "anyv2", "anyv3", "gpu", "gpuv2", "gpuv3")}[kind]
+    preferred = {"gpu": ("gpuv14", "gpuv13", "gpuv12", "gpuv11", "gpuv10", "gpuv9", "gpuv8", "gpuv7", "gpuv6", "gpuv5", "gpuv4", "gpuonly", "gpu", "gpuv2", "gpuv3"), "cpu": ("cpuv13", "cpuv12", "cpuv11", "cpuv10", "cpuv9", "cpuv8", "cpuv7", "cpuv6", "cpuv5", "cpuv4", "cpu", "cpuv2", "any", "anyv2", "anyv3")}[kind]
     if kind == "gpu" and os.environ.get("TETCN_GPU_SOLO"):
         # A GPU job reserved for fits that need most of a GPU (class "gpuhuge"); no other worker takes them.
         accepted = preferred = ("gpuhuge",)

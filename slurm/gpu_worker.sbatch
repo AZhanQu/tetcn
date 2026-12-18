@@ -2,10 +2,12 @@
 #SBATCH --job-name=tetcn-gpu
 #SBATCH --partition=gpu
 #SBATCH --gres=gpu:1
-#SBATCH --cpus-per-task=16
-#SBATCH --mem=120G
+#SBATCH --cpus-per-task=18
+#SBATCH --mem=72G
 #SBATCH --time=2-00:00:00
 #SBATCH --output=logs/%x-%j.out
+# Dec 17: 18 CPUs / 72G (was 16 / 120G, which the gpu partition's MaxMemPerCPU=4000 inflated to 31 CPUs; peak RSS with 6 fits
+# 55 GB; Slurm's start estimate was 5 h sooner).
 # One L40S shared by several worker processes (small models leave most of a GPU idle).
 # Time limit 2 days (the partition maximum; was 12 h until Nov 16): a worker stops taking fits 1.5 h before its
 # limit and then gives up its GPU, and the replacement job waited hours in the queue each time.

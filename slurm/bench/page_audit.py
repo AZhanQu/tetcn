@@ -19,6 +19,7 @@ import statistics
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -262,9 +263,24 @@ def stats(values):
     return (statistics.fmean(values), statistics.pstdev(values) if len(values) > 1 else 0.0) if values else (None, 0.0)
 
 
+def stopped_as_of(dataset, stamp):
+    """Dec 18: the 10M points stopped after their probe (studies/final_<dataset>/stopped_points.jsonl) that were stopped by the page's
+    time stamp: {(cell, exponents): record}."""
+    path = RUNS / "studies" / f"final_{dataset}" / "stopped_points.jsonl"
+    found = {}
+    if path.exists():
+        for line in open(path):
+            record = json.loads(line)
+            when = datetime.strptime(record["time_utc"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc).timestamp()
+            if when <= stamp:
+                found[(tuple(record["cell"]), tuple(record["exponents"]))] = record
+    return found
+
+
 def aggregate(dataset, rows, trials, stamp):
     """Every setting's points as of a page's time stamp."""
     queued, claims = live_sets()
+    stopped = stopped_as_of(dataset, stamp)
     cells = {(name, budget, context): {"points": {}, "xgb": collections.defaultdict(list), "flux": False, "by_exponents": {}}
              for name in ORDER for budget in BUDGETS.values() for context in CONTEXTS}
     counts = collections.Counter()
@@ -303,6 +319,9 @@ def aggregate(dataset, rows, trials, stamp):
             point["mean"], point["sd"] = stats(point["vals"])
             point["tests"] = [f["test"] for f in done if f["test"] is not None]
             point["test"], point["test_sd"] = stats(point["tests"])
+            record = stopped.get((key, next(iter(point["exponents"]))))
+            if record is not None:  # Dec 18: a stopped point is judged by its probe (mean and SD), and is never complete.
+                point.update(stopped=record, complete=False, mean=record["probe_mean"], sd=record["probe_sd"])
         start = next((p["rates"] for p in cell["points"].values() if not any(next(iter(p["exponents"])))), None)
         if start is not None:
             for point in cell["points"].values():
@@ -340,6 +359,8 @@ def parse_title(text):
             out["val"], out["val_sd"], out["low"], out["high"] = match.groups()
         elif match := re.match(r"test F1: ([\d.]+) ± ([\d.]+)", line):
             out["test"], out["test_sd"] = match.groups()
+        elif match := re.match(r"stopped after (\d+) fits: probe mean ([\d.-]+) \(SD ([\d.]+)\), below the limit ([\d.-]+)$", line):
+            out["stopped"] = match.groups()  # Dec 18: fits, probe mean, probe SD, limit.
         elif line.startswith("best point"):
             out["best"] = line
         elif line.startswith("search's best"):
@@ -367,8 +388,13 @@ def check_title(where, cell, title, groups, best_rates):
         value, n = shown_value(shown)
         check("printed rate: base×3ⁿ equals the rate that was run, with n whole", abs(value / point["rates"][group] - 1) < 2e-3 and "." not in n, f"{where} {group} {shown} vs {point['rates'][group]}")
     same("tuning chart: hover fits done", (title.get("done"), title.get("total")), (point["done"], point["total"]), where)
+    same("tuning chart: hover says stopped exactly when the point is stopped", "stopped" in title, bool(point.get("stopped")), where)
+    if point.get("stopped"):
+        record = point["stopped"]
+        same("tuning chart: a stopped point's hover gives its probe (fits, mean, SD, limit)", title.get("stopped"),
+             (str(len(record["probe_ids"])), f"{record['probe_mean']:.4f}", f"{record['probe_sd']:.4f}", f"{record['limit']:.4f}"), where)
     real = [f["val"] for f in point["fits"] if f["finished"] and f["val"] is not None]
-    if real:
+    if real and not point.get("stopped"):
         same("tuning chart: hover validation F1 (mean ± SD, range)", (title.get("val"), title.get("val_sd"), title.get("low"), title.get("high")),
              (f"{statistics.fmean(real):.4f}", f"{statistics.pstdev(real):.4f}", f"{min(real):.4f}", f"{max(real):.4f}"), where)
     if point["tests"]:
@@ -477,8 +503,8 @@ def check_chart(svg, where, cell, group, groups, best_rates, anchors):
         near("tuning chart: faint dot x at its rate", float(cx), sx(point["rates"][group]), 0.11, where)
         near("tuning chart: faint dot y at its mean validation F1", float(cy), sy(point["mean"]), 0.11, where)
     # Open circles: unfinished points on this part's line, with fits done / total.
-    opens = re.findall(r'<circle class="open" cx="([\d.]+)" cy="([\d.]+)" r="4"/><circle class="hit"[^>]*><title>(.*?)</title></circle><text class="tick"[^>]*>(\d+)/(\d+)</text>', svg, re.S)
-    for cx, cy, text, done, total in opens:
+    opens = re.findall(r'<circle class="open( run)?" cx="([\d.]+)" cy="([\d.]+)" r="4"/><circle class="hit"[^>]*><title>(.*?)</title></circle><text class="tick"[^>]*>(\d+)/(\d+)</text>(<text class="tick stoplabel"[^>]*>stopped</text>)?(<text class="tick runlabel"[^>]*>running</text>)?', svg, re.S)
+    for run_class, cx, cy, text, done, total, stop_label, run_label in opens:
         title = parse_title(text)
         rates, point = check_title(where, cell, title, groups, best_rates)
         if point is None:
@@ -487,6 +513,9 @@ def check_chart(svg, where, cell, group, groups, best_rates, anchors):
         check("tuning chart: an open circle is an unfinished point on this part's line", rates in on_axis and not point["complete"], f"{where} {point['rates']}")
         near("tuning chart: open circle x at its rate", float(cx), sx(point["rates"][group]), 0.11, where)
         same("tuning chart: fits done / total beside an open circle", (int(done), int(total)), (point["done"], point["total"]), where)
+        same("tuning chart: a stopped point carries the stopped label", bool(stop_label), bool(point.get("stopped")), where)
+        running_now = any(f["state"] == "running" for f in point["fits"])
+        same("tuning chart: a running point has the dark ring and the running label", (bool(run_class), bool(run_label)), (running_now, running_now), where)
     should = {r for r, p in points.items() if p["complete"] or r in on_axis}
     same("tuning chart: every finished point, and every unfinished one on the line, is drawn once", dict(seen), {r: 1 for r in should}, where)
     # The line joins the finished points on this part's line, in rate order.
@@ -752,7 +781,7 @@ def audit_tuning(path, rows, trials, done_logs, decisions_all):
         done, decisions = done_logs[dataset], decisions_all[dataset]
         views = {key: expected_view(dataset, key, cell, done, decisions) for key, cell in cells.items()}
         state[dataset] = (cells, views, stamp)
-        meta = re.search(r'<p class="meta">(\d+) of (\d+) active settings tuned on the 0\.01×3ⁿ grid \(10M runs only for the settings started so far; GDN, iGDNTE and iGDNcTE on TLS-Year22 and QUIC22 are planned, and the rest is paused\)\. Fits: (\d+) finished, (\d+) running, (\d+) queued, (\d+) failed, (\d+) set aside', section)
+        meta = re.search(r'<p class="meta">(\d+) of (\d+) active settings tuned on the 0\.01×3ⁿ grid \(10M runs only for the settings started so far; GDN, iGDNTE and iGDNcTE on TLS-Year22 and QUIC22 are being tuned at both contexts, and the rest is paused\)\. Fits: (\d+) finished, (\d+) running, (\d+) queued, (\d+) failed, (\d+) set aside', section)
         earlier = earlier_results(dataset, trials)
         rerun = frozenset(earlier)
         state[dataset] = (cells, views, stamp)
@@ -793,14 +822,15 @@ def audit_tuning(path, rows, trials, done_logs, decisions_all):
             if cell["flux"]:
                 checks["(in flux, not compared)"] += 1
                 continue
-            if not check("table of best rates: a row only where a rate has finished", best is not None, spot):
+            if best is None:
+                check("table of best rates: a row with no finished rate has fits running", rates == "none finished yet" and val == "" and test == "" and cell["running_points"] > 0, spot)
                 continue
             point = cell["points"][best]
             same("table of best rates: status", status, {"waiting": "not started"}.get(want_status, want_status), spot)
             same("table of best rates: points tried", int(points), len(cell["points"]), spot)
             same("table of best rates: best rates", rates, rates_inline(point["rates"]), spot)
             same("table of best rates: validation and test F1", (val, test), (f"{point['mean']:.4f}", "" if point["test"] is None else f"{point['test']:.4f}"), spot)
-        same("table of best rates: every setting with a finished rate is listed", sorted(listed), sorted(k for k, (s, b) in views.items() if b is not None), dataset)
+        same("table of best rates: every setting with a finished rate, or with fits running, is listed", sorted(listed), sorted(k for k, (s, b) in views.items() if b is not None or cells[k]["running_points"]), dataset)
         # Cards.
         blocks = re.findall(r'<div class="ctx" data-context="(\d+)">(.*?)(?=<div class="ctx" data-context|$)', section, re.S)
         same("cards: one block per context", [int(b[0]) for b in blocks], list(CONTEXTS), dataset)
@@ -861,7 +891,7 @@ def audit_tuning(path, rows, trials, done_logs, decisions_all):
                     for rates, fits in cell["xgb"].items():
                         if best is not None and status == "tuned" and rates != best:
                             checks["runs: (note) with-XGBoost fits at rates other than the tuned best"] += 0
-    summary = re.search(r"(\d+) of (\d+) active settings tuned on the 0\.01×3ⁿ grid across the three datasets \(10M runs only for the settings started so far; GDN, iGDNTE and iGDNcTE on TLS-Year22 and QUIC22 are planned, and the rest is paused\); (\d+) not tuned yet, (\d+) of them re-runs of searches that used another grid\. Fits: (\d+) finished", page)
+    summary = re.search(r"(\d+) of (\d+) active settings tuned on the 0\.01×3ⁿ grid across the three datasets \(10M runs only for the settings started so far; GDN, iGDNTE and iGDNcTE on TLS-Year22 and QUIC22 are being tuned at both contexts, and the rest is paused\); (\d+) not tuned yet, (\d+) of them re-runs of searches that used another grid\. Fits: (\d+) finished", page)
     same("tuning page: headline settings tuned is the sum of the datasets", int(summary.group(1)), total_tuned)
     same("tuning page: headline finished fits is the sum of the datasets", int(summary.group(5)), total_fits)
     near("tuning page: headline settings not tuned yet", int(summary.group(3)), totals["not tuned"], 2)

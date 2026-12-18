@@ -215,6 +215,15 @@ def chunked_gated_delta_rule(q, k, v, g, beta, chunk=GDN_CHUNK):
 def build_model(config):
     torch, nn, F = _torch()
 
+    def causal_mask(x):
+        """Steps above the diagonal are masked (step t attends to steps <= t). Float32 path: the -inf float mask in the
+        input's dtype, as before. Dec 18 (user, bf16 check): under autocast the attention runs in bfloat16 while the
+        residual stream may be float32, so a float mask of either dtype can fail; a boolean mask (True = masked) is
+        accepted at any dtype and gives the same attention."""
+        if torch.is_autocast_enabled(x.device.type):
+            return torch.ones(x.shape[1], x.shape[1], dtype=torch.bool, device=x.device).triu(1)
+        return nn.Transformer.generate_square_subsequent_mask(x.shape[1], device=x.device, dtype=x.dtype)
+
     class SinusoidalPositionalEncoding(nn.Module):
         def __init__(self, model_dim, max_sequence_length):
             super().__init__()
@@ -317,6 +326,8 @@ def build_model(config):
             self.o_proj = nn.Linear(value, width, bias=False)
 
         def forward(self, x, real=None):  # x [B, T, D]; real [B, T, 1] (1 = real flow) or None
+            if torch.is_autocast_enabled(x.device.type):  # Dec 18 (bf16 check): only under autocast; float32 otherwise.
+                return self._forward_mixed(x, real)
             B, T, _ = x.shape
             H, K, V = self.heads, self.k_dim, self.v_dim
             q = F.normalize(self.q_conv(self.q_proj(x)).view(B, T, H, K), dim=-1) * K ** -0.5
@@ -328,6 +339,29 @@ def build_model(config):
                 beta, g = beta * real, g * real
             o = gated_delta_rule(q, k, v, g, beta)                                       # [B, T, H, V]
             o = o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + 1e-5) * self.o_norm_weight
+            o = o * F.silu(self.g_proj(x).view(B, T, H, V))
+            return self.o_proj(o.reshape(B, T, H * V))
+
+        def _forward_mixed(self, x, real=None):
+            """Dec 18 (user, bf16 check): the same layer under autocast. Projections and convolutions run in the
+            autocast dtype; the delta-rule recurrence (decays, triangular solves, normalised keys, state) runs in
+            float32 with autocast switched off, since bfloat16 has no triangular solve and its 8-bit mantissa is
+            too coarse for the cumulative decays. Same arithmetic as the float32 path, up to the projections."""
+            B, T, _ = x.shape
+            H, K, V = self.heads, self.k_dim, self.v_dim
+            q = self.q_conv(self.q_proj(x)).float()
+            k = self.k_conv(self.k_proj(x)).float()
+            v = self.v_conv(self.v_proj(x)).float()
+            b, a = self.b_proj(x).float(), self.a_proj(x).float()
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                q = F.normalize(q.view(B, T, H, K), dim=-1) * K ** -0.5
+                k = F.normalize(k.view(B, T, H, K), dim=-1)
+                beta = torch.sigmoid(b)                                                  # [B, T, H]
+                g = -self.A_log.exp() * F.softplus(a + self.dt_bias)                     # [B, T, H], <= 0
+                if real is not None:
+                    beta, g = beta * real.float(), g * real.float()
+                o = gated_delta_rule(q, k, v.view(B, T, H, V), g, beta)                  # [B, T, H, V], float32
+                o = o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + 1e-5) * self.o_norm_weight
             o = o * F.silu(self.g_proj(x).view(B, T, H, V))
             return self.o_proj(o.reshape(B, T, H * V))
 
@@ -466,7 +500,7 @@ def build_model(config):
                 x = self.position(x)
             mask = None
             if config.causal:  # -inf above the diagonal: step t attends to steps <= t only.
-                mask = nn.Transformer.generate_square_subsequent_mask(x.shape[1], device=x.device, dtype=x.dtype)
+                mask = causal_mask(x)
             for layer in self.layers:
                 x = layer(x, src_mask=mask, src_key_padding_mask=padding, is_causal=mask is not None)
                 if after_layer is not None:
@@ -482,7 +516,7 @@ def build_model(config):
                 x = self.position(x)
             mask = None
             if config.causal:
-                mask = nn.Transformer.generate_square_subsequent_mask(x.shape[1], device=x.device, dtype=x.dtype)
+                mask = causal_mask(x)
             return self.layers[index](x, src_mask=mask, src_key_padding_mask=padding, is_causal=mask is not None)
 
     class AttentionResidual(nn.Module):
@@ -499,6 +533,8 @@ def build_model(config):
             self.key_weight = nn.Parameter(torch.ones(width))
 
         def forward(self, sources):
+            if torch.is_autocast_enabled(sources[0].device.type):  # Dec 18 (bf16 check): one dtype for the stack (float32).
+                sources = [source.float() for source in sources]
             values = torch.stack(sources)                                                  # [N+1, B, T, D]
             keys = values * torch.rsqrt(values.pow(2).mean(-1, keepdim=True) + 1e-6) * self.key_weight
             weights = torch.einsum("d,nbtd->nbt", self.query, keys).softmax(0)

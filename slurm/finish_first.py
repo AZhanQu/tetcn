@@ -41,6 +41,18 @@ by place, then the setting with more waiting fits first (it has started fewer fi
 - positions from 6 on share 967 and use the old file-name order (hybrids, 967_gpuv12_, before GDN, 967_gpuv7_); a worker
   reaches them only after six starts in one window.
 Context 30 (968) still waits behind all of context 15; CC25, 1M, with-XGBoost and CPU are unchanged.
+Dec 18 (user, Dec 18 2026; the stop rule of parts/p10_studies.py, FINAL_STOP_RULE): three bands of the TLS/QUIC 10M network
+fits (ROTATION_BANDS), each with its own turns and its own places (a fit ranks band + min(6, its place in its band)):
+- band 0, context 15: 961-967 (as before);
+- band 1, context 30: 968-974 (C5(a): context 30 takes turns like context 15; context 15 is still entirely before it);
+- band 2, encoder check (C5(b), user item 4 "Don't skip but move it to the end"): a 10M hybrid fit whose encoder-part
+  exponent is not 0 (lr_exponents, relative to the setting's start) ranks 975-981, after every other waiting 10M network fit
+  of both contexts; context 15's come before context 30's. Nothing is held: when no other 10M fit waits, it runs.
+Inside a setting's band, its waiting fits are ordered probe first (C5(c)): the seed-42 fits (one per split, the probe of the
+stop rule) of all its learning-rate points come first, and the points take turns at each place, so every point's probes finish
+early; then the other fits point by point, the start point (all-zero exponents) first, then the others (probe_order). Stopped points (studies/final_*/stopped_points.jsonl, T._final_stopped_points) are a backstop (C4): an
+unclaimed queue entry of a stopped point's fit is moved to T.FINAL_STOP_FOLDER by a sweep, and a held entry of such a fit is
+not brought back. Only the file names change; nothing running is cancelled.
 Run on a login node: setsid nohup .venv/bin/python slurm/finish_first.py --loop 600 >> logs/drivers/finish_first.out 2>&1 &"""
 import collections
 import json
@@ -49,6 +61,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from filelock import FileLock, Timeout
 
@@ -105,6 +118,18 @@ def resumed_10m(setting):
     """Dec 3: a 10M setting that is active (FINAL_10M_ACTIVE). Its network entries are never held or moved aside; the
     other 10M entries are (see sweep)."""
     return setting[2] == TENM_BUDGET and tuple(setting[:4]) in FINAL_10M_ACTIVE
+
+
+# Dec 18 (user, Dec 18 2026): the first rank of each rotation band of the TLS/QUIC 10M network fits (see the module docstring).
+# Band 0: context 15; band 1: context 30; band 2: the encoder check (a hybrid whose encoder exponent is not 0), after both.
+ROTATION_BANDS = {0: 961, 1: 968, 2: 975}
+# Dec 18 (user, item 4, "Don't skip but move it to the end"): a 10M hybrid fit with an encoder exponent other than 0 is ranked last
+# among the 10M network fits (band 2). False puts every 10M fit in its context's band.
+FINAL_10M_ENCODER_LAST = True
+# Dec 18: the fit tags of each identifier read with its setting: (split, seed, lr_exponents as a tuple). Filled by setting_of.
+_TAGS = {}
+# Dec 18 (C4 backstop): the ids of the network fits of stopped points, re-read when one of the files it reads has changed.
+_STOPPED = {"key": None, "ids": set()}
 # User, Nov 25, about 10 AM PST: "please remember that we're leaving XGBoost to the very end." The lowest priority (999,
 # set at 1:05 AM) was not enough: workers with nothing else they could take (CPU jobs near their time limit) ran 30
 # with-XGBoost fits during the morning. Now every sweep moves with-XGBoost queue entries to <runs>/XGBOOST_HOLD, where no
@@ -141,17 +166,35 @@ def remote_journal_ids(coord):
 
 def rotates(setting):
     """Dec 15 (rotation): a TLS/QUIC 10M network setting at context 15 (the six settings of FINAL_10M_ACTIVE at context 15).
-    Its waiting fits take turns (priority_of, position)."""
-    return setting[2] == TENM_BUDGET and setting[4] == "network" and setting[0] in GPU_FIRST_DATASETS and setting[3] == 15
+    Its waiting fits take turns (priority_of, position). Dec 18 (C5(a)): context 30 of the same six settings takes turns too,
+    in its own band (ROTATION_BANDS)."""
+    return setting[2] == TENM_BUDGET and setting[4] == "network" and setting[0] in GPU_FIRST_DATASETS and setting[3] in (15, 30)
 
 
-def priority_of(cls, setting, minutes, position=None):
+def encoder_last(setting, exponents):
+    """Dec 18 (C5(b), user item 4): a rotating 10M network fit whose encoder-part exponent is not 0 (relative to its setting's start
+    rates). lr_exponents follows sorted(final_groups(variant)), so the encoder is at the index of "encoder" in that sorted list."""
+    if not FINAL_10M_ENCODER_LAST or not rotates(setting) or not exponents:
+        return False
+    groups = sorted(T.final_groups(setting[1]))
+    return "encoder" in groups and len(groups) == len(exponents) and exponents[groups.index("encoder")] != 0
+
+
+def fit_band(setting, exponents):
+    """Dec 18: the rotation band of a waiting rotating fit (ROTATION_BANDS): 2 for the encoder check, else 1 for context 30 and
+    0 for context 15."""
+    if encoder_last(setting, exponents):
+        return 2
+    return 1 if setting[3] == 30 else 0
+
+
+def priority_of(cls, setting, minutes, position=None, band=None):
     """Queue priority of an entry whose setting has `minutes` of estimated work left.
     CPU classes: budget (10K, 100K, 1M), then context 15 before 30, then least work left.
     GPU classes: the position of (budget, context) in GPU_ORDER, then least work left.
     Only the order of waiting fits changes; nothing running is cancelled (user, Nov 23: "Please do not cancel any runs").
-    `position` (Dec 15, rotation) is the position of a waiting fit in the order of all rotating waiting fits (see sweep); it is
-    used only for a setting that rotates()."""
+    `position` (Dec 15, rotation) is the place of a waiting fit in its rotation band (see sweep); it is used only for a setting
+    that rotates(). `band` (Dec 18) is that band (fit_band); None means context 15 (band 0) or context 30 (band 1)."""
     work = min(149, int(21 * math.log10(1 + minutes)))
     if setting[2] == TENM_BUDGET and setting[4] == "network":
         # Dec 3 (user, Dec 3 2026): 10M network fits after every 1M context-30 GPU fit (950-989) and before the with-XGBoost
@@ -160,14 +203,18 @@ def priority_of(cls, setting, minutes, position=None):
         # User, Dec 13 2026: "Prioritize TLS and QUIC fits over CC25." TLS/QUIC 10M fits now rank 960-968, ahead of CC25's
         # 1M context-30 GPU fits (970-989); a CC25 10M fit (none is active) would rank 990-998 as before.
         # Dec 13 (user, Dec 13 2026: "Double it for 10M now"): 10M length 16 and FINAL_10M_CPU_FACTOR 40 double the CPU estimate of
-        # one 10M fit (final_cpu_minutes: 12,600 -> 25,200 minutes; x 8 below). The band stays 960-968 in every queue state
-        # (test_finish_first_10m). Checked on the Dec 13 builds: a 10M setting with 3 or 4 fits waiting moves one step later
+        # one 10M fit (final_cpu_minutes: 12,600 -> 25,200 minutes; x 8 below). Without a place (a claimed, finished or remote
+        # fit), the 10M rank stays 960-968 in every queue state (test_finish_first_10m); fits with a place use 961-981 (below).
+        # Checked on the Dec 13 builds: a 10M setting with 3 or 4 fits waiting moves one step later
         # (e.g. TLS GDN context 15: 966 -> 967); from 5 fits on, the priority equals the length-8 one.
         if position is not None and rotates(setting):
             # Dec 15 (rotation; user, Dec 15 2026). A waiting fit ranks 961 + min(6, position): its position among all rotating
-            # waiting fits, in the order sweep computes (see the module docstring). Work left is not used here. Ranks 961-967
-            # stay inside the 960-968 band of the rule below.
-            return 961 + min(6, position)
+            # waiting fits, in the order sweep computes (see the module docstring). Work left is not used here. Ranks 961-981
+            # (three bands of seven, ROTATION_BANDS); the 960-968 rule below applies only to fits without a place.
+            # Dec 18 (C5(a), C5(b)): the band sets the first rank: 961 (context 15), 968 (context 30), 975 (encoder check).
+            if band is None:
+                band = 1 if setting[3] == 30 else 0
+            return ROTATION_BANDS[band] + min(6, position)
         if setting[0] in GPU_FIRST_DATASETS:
             return 960 + min(7, work // 17) + (1 if setting[3] == 30 else 0)
         return 990 + min(7, work // 17) + (1 if setting[3] == 30 else 0)
@@ -314,11 +361,67 @@ def setting_of(identifier):
             spec = T.read_json(T.trial_dir(identifier) / "spec.json")
             _HOURS[identifier] = (spec.get("resources") or {}).get("cpu_hours")
             tags = spec.get("tags") or {}
+            _TAGS[identifier] = (tags.get("split"), tags.get("seed"), tuple(tags.get("lr_exponents") or ()))
             _SPECS[identifier] = ((spec["data"]["dataset"], tags["variant"], tags["budget"], int(tags["context"]), tags.get("arm", "network"))
                                   if tags.get("stage") == "final" and "variant" in tags else None)
         except Exception:
             _SPECS[identifier] = None
     return _SPECS[identifier]
+
+
+def fit_tags(identifier):
+    """Dec 18: (split, seed, lr_exponents) of a fit from its spec's tags; (None, None, ()) when the spec cannot be read."""
+    setting_of(identifier)
+    return _TAGS.get(identifier, (None, None, ()))
+
+
+def probe_order(identifiers):
+    """Dec 18 (C5(c), probe first): the order of one setting's waiting fits in its band. First the seed-42 fits (one per split: the probe
+    of the stop rule, T.FINAL_STOP_SEED) of every learning-rate point, round-robin across the points at each place, so the five probes
+    of each point come before any sixth probe. Then the other fits, point by point: the start point (all-zero exponents) first, then the
+    other points in exponent order; within a point, in split order. The order is the same at every sweep (by split, id)."""
+    per_point = collections.defaultdict(list)
+    for identifier in identifiers:
+        split, seed, exponents = fit_tags(identifier)
+        per_point[exponents].append((seed != T.FINAL_STOP_SEED, -1 if split is None else split, identifier))
+    ranked = []
+    for exponents, fits in per_point.items():
+        fits.sort()
+        start = exponents == (0,) * len(exponents)
+        for ordinal, (not_probe, _, identifier) in enumerate(fits):
+            if not not_probe:  # A probe: round-robin across the points (ordinal among this point's probes).
+                ranked.append(((0, ordinal, exponents), identifier))
+            else:  # The other fits: point by point, the start point first, then the others in exponent order.
+                ranked.append(((1, not start, exponents, ordinal), identifier))
+    return [identifier for _, identifier in sorted(ranked)]
+
+
+def stopped_fit_ids():
+    """Dec 18 (C4 backstop): ids of the network fits of the points the driver stopped (studies/final_*/stopped_points.jsonl, read with
+    the driver's own reader T._final_stopped_points). A point is (variant, budget, context) and its lr_exponents, as in final_study.
+    Re-read only when one of the files it reads has changed. If a file cannot be read right now (a partial line, a bad row, a file
+    removed meanwhile), one line is logged, the previous ids are returned and the cache key is kept, so the next sweep tries again."""
+    try:
+        studies = [T.RUNS_ROOT / "studies" / f"final_{dataset}" for dataset in T.FINAL_DATASETS]
+        studies = [study for study in studies if (study / "stopped_points.jsonl").exists()]
+        files = [path for study in studies for path in (study / "stopped_points.jsonl", study / "trials.jsonl") if path.exists()]
+        key = tuple((str(path), path.stat().st_mtime_ns) for path in files)
+        if key != _STOPPED["key"]:
+            found = set()
+            for study in studies:
+                stopped = T._final_stopped_points(SimpleNamespace(directory=study))
+                if not stopped or not (study / "trials.jsonl").exists():
+                    continue
+                for row in T.read_jsonl(study / "trials.jsonl"):
+                    tags = row.get("tags") or {}
+                    if tags.get("stage") == "final" and tags.get("arm") == "network" and "variant" in tags:
+                        point = ((tags["variant"], tags["budget"], int(tags["context"])), tuple(tags.get("lr_exponents") or ()))
+                        if point in stopped:
+                            found.add(row["id"])
+            _STOPPED.update(key=key, ids=found)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(time.strftime("%F %T"), "stopped points not re-read:", type(error).__name__, error, flush=True)
+    return _STOPPED["ids"]
 
 
 COORD_SWEEPS = {"n": 0}  # Dec 13 (coord): sweeps completed by this process, written to coord/finish_first.json.
@@ -348,6 +451,10 @@ def _sweep(coord):
     remote_ids = {name.rsplit(".", 1)[0].split("_")[-1] for folder in (queue, *(T.RUNS_ROOT / name for name in HELD_FOLDERS))
                   if folder.exists() for name in os.listdir(folder) if name.count("_") >= 2 and name.split("_", 2)[1] == "remote"}
     remote_ids |= remote_journal_ids(coord)
+    # Dec 18 (C4 backstop): fits of stopped points are never brought back from a held folder, and their unclaimed entries are moved aside
+    # below. A coord journal of any state keeps its fit where it is (as in T.final_stop_set_aside).
+    stopped_ids = stopped_fit_ids()
+    journaled = {path.stem for path in (coord / "journal").glob("*.json")} if (coord / "journal").exists() else set()
     # Dec 3 (item 1b): entries of a setting that is active now come back from the Dec 3 held folder (queue_paused_10m_<tag>), when
     # their trial has no result. Only that folder is scanned: never the Nov 13 folder named queue_paused_10m.
     held_10m = T.RUNS_ROOT / f"queue_paused_10m_{PAUSED_10M_TAG}"
@@ -358,7 +465,7 @@ def _sweep(coord):
                 continue
             setting = setting_of(parts[2].rsplit(".", 1)[0])
             if setting is None or not resumed_10m(setting) or (T.trial_dir(parts[2].rsplit(".", 1)[0]) / "result.json").exists() \
-                    or parts[2].rsplit(".", 1)[0] in remote_ids:
+                    or parts[2].rsplit(".", 1)[0] in remote_ids or parts[2].rsplit(".", 1)[0] in stopped_ids:
                 continue
             try:
                 os.rename(path, queue / path.name)
@@ -374,8 +481,9 @@ def _sweep(coord):
         if setting is not None:  # Dec 13 (coord): a `remote` entry is a fit running on another cluster: never renamed or held.
             (remote_entries if parts[1] == "remote" else entries).append((entry, parts[0], parts[1], parts[2], identifier, setting))
     now, remaining, counted = time.time(), collections.Counter(), set()
-    archived, aside, kept, paused, lowered = archived_ids(), 0, [], 0, 0
-    turn_running, turn_waiting = collections.Counter(), collections.defaultdict(list)  # Dec 15 (rotation): per rotating setting.
+    archived, aside, kept, paused, lowered, stopped_aside = archived_ids(), 0, [], 0, 0, 0
+    # Dec 15 (rotation): running fits per (band, rotating setting); Dec 18: waiting fits per (band, setting) (fit_band), with the band of each.
+    turn_running, turn_waiting, band_of = collections.Counter(), collections.defaultdict(list), {}
     # Nov 26 (~9:10 PM PST): CPU-class with-XGBoost and context-30 entries are no longer held (user: "start CPUs on the XGBoost
     # arms and then the context 30 fits"); held copies of them go back to the queue every sweep. GPU-class ones stay held.
     live_ids = {item[4] for item in entries if item[2].startswith("gpu")}  # Fits with a GPU entry in queue/ already.
@@ -389,7 +497,7 @@ def _sweep(coord):
                 if len(parts) != 3:
                     continue
                 identifier = parts[2].rsplit(".", 1)[0]
-                if identifier in remote_ids or parts[1] == "remote":
+                if identifier in remote_ids or parts[1] == "remote" or identifier in stopped_ids:
                     continue
                 setting = setting_of(identifier) if not parts[1].startswith("cpu") else None
                 resumed = (setting is not None and held_dir.name != XGBOOST_HOLD  # Network and with-XGBoost (re-held below).
@@ -462,6 +570,17 @@ def _sweep(coord):
             except FileNotFoundError:
                 pass
             continue
+        if identifier in stopped_ids and identifier not in journaled and identifier not in remote_ids and T._final_fit_open(identifier):
+            # Dec 18 (C4 backstop): an unclaimed fit of a stopped point leaves the queue, as the driver does when it stops the point
+            # (T.final_stop_set_aside). A fit with a fresh claim keeps its entry; once its claim is stale, the next sweep moves it.
+            target = T.RUNS_ROOT / T.FINAL_STOP_FOLDER
+            target.mkdir(exist_ok=True)
+            try:
+                os.rename(entry, target / entry.name)
+                stopped_aside += 1
+            except FileNotFoundError:
+                pass
+            continue
         if identifier in archived:
             # Also while it is running (Nov 22, 8:30 PM PST): a fit needs no queue entry to finish, and without one it
             # cannot be started again when its job is cancelled or dies.
@@ -488,10 +607,12 @@ def _sweep(coord):
         minutes = T.final_cpu_minutes(name, budget) * (1 if dataset == "cc25" else 8)
         remaining[setting] += minutes * (0.5 if running else 1.0)
         if rotates(setting):  # Dec 15 (rotation): a waiting fit takes a place in its setting; a running one (or one on another cluster) does not.
+            band = fit_band(setting, fit_tags(identifier)[2])  # Dec 18: band 0, 1 or 2 (see the module docstring).
             if running or identifier in remote_ids:
-                turn_running[setting] += 1
+                turn_running[(band, setting)] += 1  # Dec 18: running fits are counted per band too (an encoder-check fit is band 2).
             else:
-                turn_waiting[setting].append(identifier)
+                band_of[identifier] = band
+                turn_waiting[(band, setting)].append(identifier)
         if not running:
             try:
                 lowered += lower_estimate(identifier, setting)
@@ -504,21 +625,32 @@ def _sweep(coord):
         dataset, name, budget, _, _ = setting
         minutes = T.final_cpu_minutes(name, budget) * (1 if dataset == "cc25" else 8)
         remaining[setting] += minutes * 0.5
-        if rotates(setting):  # Dec 15 (rotation): a fit on another cluster is one of its setting's running fits.
-            turn_running[setting] += 1
+        if rotates(setting):  # Dec 15 (rotation): a fit on another cluster is one of its setting's running fits (its band, Dec 18).
+            turn_running[(fit_band(setting, fit_tags(identifier)[2]), setting)] += 1
     # Dec 15 (rotation): a waiting fit of a rotating setting has place = its setting's running count - the smallest running count over
     # the rotating settings with waiting fits + its index among the setting's waiting fits (by id). All waiting fits of the rotating
     # settings are then put in one order: by place, the setting with more waiting fits first (it has started fewer), then setting and
     # id. The position in that order is what priority_of ranks (961 + min(6, position)); see the module docstring.
-    base = min((turn_running[s] for s in turn_waiting if turn_waiting[s]), default=0)
-    ordered = sorted((turn_running[s] - base + number, -len(waiting), s, identifier)
-                     for s, waiting in turn_waiting.items() for number, identifier in enumerate(sorted(waiting)))
-    place = {identifier: position for position, (_, _, _, identifier) in enumerate(ordered)}
+    # Dec 18 (C5): the same rule inside each band (ROTATION_BANDS): the base is taken over the settings with a waiting fit in that band,
+    # the place of a waiting fit is its index in probe_order (probes first, then point by point) plus its setting's running count in that
+    # band less the base. Band 2 (the encoder check) is ordered context 15 first, then by place. Each band's places start at 0.
+    place = {}
+    for band in ROTATION_BANDS:
+        lists = {s: waiting for (b, s), waiting in turn_waiting.items() if b == band and waiting}
+        base = min((turn_running[(band, s)] for s in lists), default=0)
+        ordered = sorted((s[3] if band == 2 else 0, turn_running[(band, s)] - base + number, -len(waiting), s[3], s, identifier)
+                         for s, waiting in lists.items() for number, identifier in enumerate(probe_order(waiting)))
+        place.update({row[-1]: position for position, row in enumerate(ordered)})
+    # Dec 18: the band a setting's waiting fits start in (its smallest band with a waiting fit), for the log's "first" line.
+    first_band = {}
+    for (b, s), waiting in turn_waiting.items():
+        if waiting:
+            first_band[s] = min(b, first_band.get(s, b))
     moved = 0
     for entry, old, cls, rest, identifier, setting in entries:
         if rotates(setting) and identifier not in place:
             continue  # Dec 15 (rotation): claimed, finished or on another cluster: the entry keeps its name (never renamed mid-claim).
-        new = priority_of(cls, setting, remaining[setting], place.get(identifier))
+        new = priority_of(cls, setting, remaining[setting], place.get(identifier), band_of.get(identifier))
         if int(old) == new:
             continue
         target = queue / f"{new:03d}_{cls}_{rest}"
@@ -533,10 +665,18 @@ def _sweep(coord):
                 marker.write_text(target.name)
         except FileNotFoundError:
             pass
-    first = sorted((priority_of("gpuv7", s, m, 0 if turn_waiting.get(s) else None), s[:4], round(m)) for s, m in remaining.items())[:4]
-    # Dec 15 (rotation): (running, waiting) fits of each rotating setting, for the log only.
-    turns = {f"{s[0]} {s[1]}": (turn_running[s], len(turn_waiting[s])) for s in sorted(set(turn_running) | set(turn_waiting))}
-    print(time.strftime("%F %T"), f"{len(entries)} entries, {len(remaining)} settings, {moved} renamed, {aside} archived entries moved aside, {paused} paused-context entries moved aside, {lowered} CPU-time estimates lowered, {held} with-XGBoost entries held back; first: {first}; 10M context-15 turns (running, waiting): {turns}", flush=True)
+    first = sorted((priority_of("gpuv7", s, m, 0 if s in first_band else None, first_band.get(s)), s[:4], round(m))
+                   for s, m in remaining.items())[:4]
+    # Dec 15 (rotation), Dec 18 (C5(a)): (running, waiting) fits of each rotating setting, for the log only; one line per context.
+    waiting_of, running_of = collections.Counter(), collections.Counter()
+    for (_, s), waiting in turn_waiting.items():
+        waiting_of[s] += len(waiting)
+    for (_, s), count in turn_running.items():
+        running_of[s] += count
+    turns = {context: {f"{s[0]} {s[1]}": (running_of[s], waiting_of[s])
+                       for s in sorted(set(running_of) | set(waiting_of)) if s[3] == context}
+             for context in (15, 30)}
+    print(time.strftime("%F %T"), f"{len(entries)} entries, {len(remaining)} settings, {moved} renamed, {aside} archived entries moved aside, {paused} paused-context entries moved aside, {stopped_aside} stopped-point entries moved aside, {lowered} CPU-time estimates lowered, {held} with-XGBoost entries held back; first: {first}; 10M context-15 turns (running, waiting): {turns[15]}; 10M context-30 turns (running, waiting): {turns[30]}", flush=True)
     # Dec 13 (coord): the broker checks that this file changes, which shows finish_first is alive and knows the markers.
     COORD_SWEEPS["n"] += 1
     T.write_json(coord / "finish_first.json", {"coord_aware": 1, "sweeps": COORD_SWEEPS["n"], "pid": os.getpid()})

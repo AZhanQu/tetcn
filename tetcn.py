@@ -1662,6 +1662,15 @@ def chunked_gated_delta_rule(q, k, v, g, beta, chunk=GDN_CHUNK):
 def build_model(config):
     torch, nn, F = _torch()
 
+    def causal_mask(x):
+        """Steps above the diagonal are masked (step t attends to steps <= t). Float32 path: the -inf float mask in the
+        input's dtype, as before. Dec 18 (user, bf16 check): under autocast the attention runs in bfloat16 while the
+        residual stream may be float32, so a float mask of either dtype can fail; a boolean mask (True = masked) is
+        accepted at any dtype and gives the same attention."""
+        if torch.is_autocast_enabled(x.device.type):
+            return torch.ones(x.shape[1], x.shape[1], dtype=torch.bool, device=x.device).triu(1)
+        return nn.Transformer.generate_square_subsequent_mask(x.shape[1], device=x.device, dtype=x.dtype)
+
     class SinusoidalPositionalEncoding(nn.Module):
         def __init__(self, model_dim, max_sequence_length):
             super().__init__()
@@ -1764,6 +1773,8 @@ def build_model(config):
             self.o_proj = nn.Linear(value, width, bias=False)
 
         def forward(self, x, real=None):  # x [B, T, D]; real [B, T, 1] (1 = real flow) or None
+            if torch.is_autocast_enabled(x.device.type):  # Dec 18 (bf16 check): only under autocast; float32 otherwise.
+                return self._forward_mixed(x, real)
             B, T, _ = x.shape
             H, K, V = self.heads, self.k_dim, self.v_dim
             q = F.normalize(self.q_conv(self.q_proj(x)).view(B, T, H, K), dim=-1) * K ** -0.5
@@ -1775,6 +1786,29 @@ def build_model(config):
                 beta, g = beta * real, g * real
             o = gated_delta_rule(q, k, v, g, beta)                                       # [B, T, H, V]
             o = o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + 1e-5) * self.o_norm_weight
+            o = o * F.silu(self.g_proj(x).view(B, T, H, V))
+            return self.o_proj(o.reshape(B, T, H * V))
+
+        def _forward_mixed(self, x, real=None):
+            """Dec 18 (user, bf16 check): the same layer under autocast. Projections and convolutions run in the
+            autocast dtype; the delta-rule recurrence (decays, triangular solves, normalised keys, state) runs in
+            float32 with autocast switched off, since bfloat16 has no triangular solve and its 8-bit mantissa is
+            too coarse for the cumulative decays. Same arithmetic as the float32 path, up to the projections."""
+            B, T, _ = x.shape
+            H, K, V = self.heads, self.k_dim, self.v_dim
+            q = self.q_conv(self.q_proj(x)).float()
+            k = self.k_conv(self.k_proj(x)).float()
+            v = self.v_conv(self.v_proj(x)).float()
+            b, a = self.b_proj(x).float(), self.a_proj(x).float()
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                q = F.normalize(q.view(B, T, H, K), dim=-1) * K ** -0.5
+                k = F.normalize(k.view(B, T, H, K), dim=-1)
+                beta = torch.sigmoid(b)                                                  # [B, T, H]
+                g = -self.A_log.exp() * F.softplus(a + self.dt_bias)                     # [B, T, H], <= 0
+                if real is not None:
+                    beta, g = beta * real.float(), g * real.float()
+                o = gated_delta_rule(q, k, v.view(B, T, H, V), g, beta)                  # [B, T, H, V], float32
+                o = o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + 1e-5) * self.o_norm_weight
             o = o * F.silu(self.g_proj(x).view(B, T, H, V))
             return self.o_proj(o.reshape(B, T, H * V))
 
@@ -1913,7 +1947,7 @@ def build_model(config):
                 x = self.position(x)
             mask = None
             if config.causal:  # -inf above the diagonal: step t attends to steps <= t only.
-                mask = nn.Transformer.generate_square_subsequent_mask(x.shape[1], device=x.device, dtype=x.dtype)
+                mask = causal_mask(x)
             for layer in self.layers:
                 x = layer(x, src_mask=mask, src_key_padding_mask=padding, is_causal=mask is not None)
                 if after_layer is not None:
@@ -1929,7 +1963,7 @@ def build_model(config):
                 x = self.position(x)
             mask = None
             if config.causal:
-                mask = nn.Transformer.generate_square_subsequent_mask(x.shape[1], device=x.device, dtype=x.dtype)
+                mask = causal_mask(x)
             return self.layers[index](x, src_mask=mask, src_key_padding_mask=padding, is_causal=mask is not None)
 
     class AttentionResidual(nn.Module):
@@ -1946,6 +1980,8 @@ def build_model(config):
             self.key_weight = nn.Parameter(torch.ones(width))
 
         def forward(self, sources):
+            if torch.is_autocast_enabled(sources[0].device.type):  # Dec 18 (bf16 check): one dtype for the stack (float32).
+                sources = [source.float() for source in sources]
             values = torch.stack(sources)                                                  # [N+1, B, T, D]
             keys = values * torch.rsqrt(values.pow(2).mean(-1, keepdim=True) + 1e-6) * self.key_weight
             weights = torch.einsum("d,nbtd->nbt", self.query, keys).softmax(0)
@@ -2534,6 +2570,15 @@ def _load_finished_training(out_dir, spec):
     return history, saved["state_dict"], int(saved["best_epoch"]), metrics
 
 
+def precision_guard(precision, device_type):
+    """Dec 18: validate train.precision (absent, "fp32" or "bf16"). bf16 needs CUDA: never a silent float32 fallback."""
+    if precision not in (None, "fp32", "bf16"):
+        raise ValueError(f"Unknown precision {precision!r}.")
+    if precision == "bf16" and device_type != "cuda":
+        raise ValueError("bf16 fits run on a GPU only.")
+    return precision
+
+
 def fit_and_evaluate(spec, out_dir, device, log):
     """Train one model as specified, keep the best validation epoch, then evaluate it."""
     import torch
@@ -2578,6 +2623,21 @@ def fit_and_evaluate(spec, out_dir, device, log):
     if step_scheme not in STEP_WEIGHTS or (step_scheme != "uniform" and not config.per_step):
         raise ValueError(f"Step weighting {step_scheme!r} needs a per-step model and one of {STEP_WEIGHTS}.")
     pad_value = (0.0 - train_feed.mean) / train_feed.scale  # Raw zeros after standardisation: TLS/QUIC padding.
+    # Dec 18 (user, bf16 check): train.precision "bf16" runs the training forward pass under bf16 autocast; the loss,
+    # clipping, the optimizer, validation and the final evaluation stay float32. Absent or "fp32" is the float32 path
+    # every existing spec has always run (no autocast). The field is part of the trial id, so fp32 controls of a
+    # bf16 fit carry their own ids. bf16 fits run on a GPU only: never a silent float32 fallback.
+    precision = precision_guard(train_spec.get("precision"), device.type)
+    if precision is not None and device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+
+    def forward(inputs, per_step):
+        """The model's output (per-step logits or the window logits), float32 whatever the precision."""
+        if precision != "bf16":
+            return model.step_logits(inputs) if per_step else model(inputs)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            output = model.step_logits(inputs) if per_step else model(inputs)
+        return output.float()
 
     def batch_loss(inputs, targets):
         """Window loss, or for per-step models (user, Nov 20) the mean loss over every step, each step carrying its
@@ -2585,8 +2645,8 @@ def fit_and_evaluate(spec, out_dir, device, log):
         zero-padded at the end, and the steps after its last packet keep the flow's label (the answer after the
         flow ended). Validation and evaluation use the last step's prediction (model(x))."""
         if not config.per_step:
-            return criterion(model(inputs), targets)
-        logits = model.step_logits(inputs)
+            return criterion(forward(inputs, False), targets)
+        logits = forward(inputs, True)
         if step_scheme == "uniform":
             return criterion(logits.reshape(-1, logits.shape[-1]), targets.repeat_interleave(logits.shape[1]))
         losses = nn.functional.cross_entropy(logits.transpose(1, 2), targets[:, None].expand(-1, logits.shape[1]), reduction="none")
@@ -2687,6 +2747,9 @@ def fit_and_evaluate(spec, out_dir, device, log):
         "anchored": bool(data.get("anchored", False)),
         "evaluations": {},
     }
+    if precision is not None:  # Dec 18: recorded only for specs that name a precision (the bf16 check and its controls).
+        result["precision"] = precision
+        result["peak_gpu_gb"] = torch.cuda.max_memory_allocated() / 2 ** 30 if device.type == "cuda" else None
     if best_state is None:
         result["status_detail"] = "no valid epoch"
         return result
@@ -3404,10 +3467,12 @@ def worker_loop(kind, threads, idle_exit_minutes=30, deadline_hours=46.0):
     # v10 (Nov 20): the softsign step weighting (the causal models' scheme).
     # v11 (Nov 25): the interleaved GDN hybrids (variant "igdnte"); workers started before that code ignore them.
     # v12 (Nov 25, ~6:30 PM PST): the interleaved models' second design (ModelConfig.attnres_final); older workers ignore them.
-    versions = [f"v{n}" for n in range(4, 14)]
-    preferred = {"gpu": ["gpu" + v for v in versions] + ["gpuonly", "gpu", "gpuv2", "gpuv3"],
-                 "cpu": ["cpu" + v for v in versions] + ["cpu", "cpuv2", "any", "anyv2", "anyv3"]}[kind]
-    accepted = preferred + {"gpu": ["any", "anyv2", "anyv3"], "cpu": ["gpu", "gpuv2", "gpuv3"]}[kind]
+    # v14 (Dec 18, user: bf16 check): fits whose train spec names a precision ("bf16" or explicit "fp32"). A worker started
+    # before this code ignores the field and would store a float32 result under a bf16 id, so only GPU workers built
+    # from this code take the class; CPU workers never do.
+    accepted = {"gpu": ("gpuv14", "gpuv13", "gpuv12", "gpuv11", "gpuv10", "gpuv9", "gpuv8", "gpuv7", "gpuv6", "gpuv5", "gpuv4", "gpu", "any", "gpuv2", "anyv2", "gpuv3", "anyv3", "gpuonly"),
+                "cpu": ("cpuv13", "cpuv12", "cpuv11", "cpuv10", "cpuv9", "cpuv8", "cpuv7", "cpuv6", "cpuv5", "cpuv4", "cpu", "cpuv2", "any", "anyv2", "anyv3", "gpu", "gpuv2", "gpuv3")}[kind]
+    preferred = {"gpu": ("gpuv14", "gpuv13", "gpuv12", "gpuv11", "gpuv10", "gpuv9", "gpuv8", "gpuv7", "gpuv6", "gpuv5", "gpuv4", "gpuonly", "gpu", "gpuv2", "gpuv3"), "cpu": ("cpuv13", "cpuv12", "cpuv11", "cpuv10", "cpuv9", "cpuv8", "cpuv7", "cpuv6", "cpuv5", "cpuv4", "cpu", "cpuv2", "any", "anyv2", "anyv3")}[kind]
     if kind == "gpu" and os.environ.get("TETCN_GPU_SOLO"):
         # A GPU job reserved for fits that need most of a GPU (class "gpuhuge"); no other worker takes them.
         accepted = preferred = ("gpuhuge",)
@@ -5826,6 +5891,213 @@ def final_cycle_need(scores, order):
     return set(move[1]) if move[0] == "want" else set()
 
 
+# Dec 18 (user, Dec 18 2026): at 10M a learning-rate point is stopped after 5 fits when those fits are clearly worse. The probe
+# is the seed-42 fit of each split (FINAL_SPLITS), whatever order they finish in. A point is stopped when its probe mean is
+# below the lowest "limit" of the complete points of its setting, the limit being a complete point's mean less 5 SD of its 15
+# fits (the SD point_outcome returns). A stopped point scores its probe mean from then on, is never the best, and its queued
+# fits are moved to FINAL_STOP_FOLDER (never deleted). Budgets other than those in FINAL_STOP_BUDGETS are unchanged.
+FINAL_STOP_BUDGETS = {10_000_000}
+FINAL_STOP_SEED = 42
+FINAL_STOP_FITS = 5
+FINAL_STOP_SDS = 5
+FINAL_STOP_RULE = "stop_5sd_seed42"
+FINAL_STOP_FOLDER = "queue_stopped_5sd_20261218"
+_FINAL_FIT_CACHE = {}  # identifier -> (result.json st_mtime_ns, (status, val F1)) of a finished, readable fit. Never cached without a result.
+_FINAL_RUN_CACHE = {}  # identifier -> (split, seed) from the spec's tags. A spec is written once, so it is cached once read.
+
+
+def _final_fit_run(identifier):
+    """(split, seed) of a fit from its spec's tags; None while its spec cannot be read."""
+    if identifier not in _FINAL_RUN_CACHE:
+        try:
+            tags = read_json(trial_dir(identifier) / "spec.json")["tags"]
+            _FINAL_RUN_CACHE[identifier] = (tags["split"], tags["seed"])
+        except (OSError, ValueError, KeyError):
+            return None
+    return _FINAL_RUN_CACHE[identifier]
+
+
+def _fit_brief(identifier):
+    """(status, val F1) of a fit whose result.json is finished and readable; None otherwise. The F1 is the one _val_f1 gives:
+    None unless the status is ok. Cached on the result file's st_mtime_ns, so a rewritten result (a rescore, or an oom fit
+    requeued) is read again."""
+    try:
+        mtime = (trial_dir(identifier) / "result.json").stat().st_mtime_ns
+    except OSError:
+        return None
+    cached = _FINAL_FIT_CACHE.get(identifier)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+    try:
+        record = trial_result(identifier)
+    except (OSError, ValueError):
+        return None
+    if record is None:
+        return None
+    metrics = (((record.get("result") or {}).get("evaluations") or {}).get("val") or {}).get("metrics") or {}
+    status = record.get("status")
+    brief = (status, metrics.get("capture_balanced_macro_f1") if status == "ok" else None)
+    _FINAL_FIT_CACHE[identifier] = (mtime, brief)
+    return brief
+
+
+def _fresh_claim(identifier):
+    try:
+        return time.time() - (RUNS_ROOT / "claims" / identifier).stat().st_mtime < STALE_CLAIM_SECONDS
+    except FileNotFoundError:
+        return False
+
+
+def _final_fit_open(identifier):
+    """A fit neither finished nor freshly claimed (a fit that nothing is doing and that would have to be run)."""
+    return not (trial_dir(identifier) / "result.json").exists() and not _fresh_claim(identifier)
+
+
+def _final_fit_claimed(identifier):
+    """A fit not finished but freshly claimed by a worker: its queue entry stays until the worker finishes it."""
+    return not (trial_dir(identifier) / "result.json").exists() and _fresh_claim(identifier)
+
+
+def _final_spec_id(spec):
+    """The trial id enqueue gives a spec (computed, nothing is written): how a fit is named without being queued."""
+    return trial_id({**spec, "pipeline_version": PIPELINE_VERSION})
+
+
+def _final_listed_rates(ids):
+    """train.learning_rates of the first listed fit whose spec can be read (the rates the point was queued with); None if none."""
+    for identifier in ids:
+        try:
+            return read_json(trial_dir(identifier) / "spec.json")["train"]["learning_rates"]
+        except (OSError, ValueError, KeyError):
+            continue
+    return None
+
+
+def final_stop_probe(fits):
+    """The probe of a learning-rate point. fits: (split, seed, identifier) for each of the point's fits. Returns
+    [(identifier, value)] for the seed-42 fit of each split in FINAL_SPLITS, in split order, where a failed fit's value is -1 (as
+    point_outcome counts it). Returns None while one of those five is missing, unfinished, or did not run (status oom). The
+    choice does not depend on finish order, so the same point gives the same probe at every restart."""
+    by_split = {}
+    for split, seed, identifier in fits:
+        if seed == FINAL_STOP_SEED:
+            by_split.setdefault(split, []).append(identifier)
+    probe = []
+    for split in FINAL_SPLITS:
+        candidates = sorted(by_split.get(split, []))
+        brief = _fit_brief(candidates[0]) if candidates else None
+        if brief is None or brief[0] in NOT_RUN_STATUSES:
+            return None
+        probe.append((candidates[0], -1.0 if brief[1] is None else brief[1]))
+    return probe
+
+
+def final_stop_threshold(scores, spreads, stopped):
+    """The limit a probe must fall below: the lowest of score - 5 x SD over the complete points that are not stopped (scores
+    holds only complete points and stopped ones). Returns (limit, that point's exponents), or (None, None) if there is none."""
+    bounds = [(scores[e] - FINAL_STOP_SDS * spreads[e], e) for e in scores if e not in stopped]
+    if not bounds:
+        return None, None
+    limit, reference = min(bounds)
+    return limit, reference
+
+
+def final_stop_verdict(values, threshold):
+    """(stop, probe mean, probe SD). Stops only when the mean is strictly below the limit; no limit (no complete point), no stop."""
+    mean = sum(values) / len(values)
+    return threshold is not None and mean < threshold, mean, statistics.pstdev(values)
+
+
+def _final_stopped_points(study):
+    """Points stopped after their probe, from studies/<study>/stopped_points.jsonl: {(cell, exponents): record}. Read at every
+    start, so a driver restart scores each stopped point as it did when it was stopped. study: anything with a .directory."""
+    return {(tuple(r["cell"]), tuple(r["exponents"])): r for r in read_jsonl(study.directory / "stopped_points.jsonl")}
+
+
+def _final_move_aside(identifiers):
+    """The move of final_stop_set_aside. Raises filelock.Timeout when the queue lock is busy for 5 minutes."""
+    from filelock import FileLock
+    (RUNS_ROOT / "coord").mkdir(parents=True, exist_ok=True)
+    moved = []
+    with FileLock(str(RUNS_ROOT / "coord" / "queue.lock"), timeout=300):
+        queue = RUNS_ROOT / "queue"
+        if not queue.exists():
+            return moved
+        # Dec 13 (coord): a fit that runs on another cluster (class remote, or a coord journal of its own) is never moved here.
+        # A journal of any state keeps the fit where it is, which is the safe side: the fit then runs as it did before.
+        journaled = {p.stem for p in (RUNS_ROOT / "coord" / "journal").glob("*.json")} if (RUNS_ROOT / "coord" / "journal").exists() else set()
+        wanted = {i for i in identifiers if _final_fit_open(i) and i not in journaled}
+        for entry in sorted(queue.iterdir()):
+            if entry.name.rsplit(".", 1)[0].split("_")[-1] not in wanted or entry.name.split("_", 2)[1:2] == ["remote"]:
+                continue
+            (RUNS_ROOT / FINAL_STOP_FOLDER).mkdir(parents=True, exist_ok=True)
+            try:
+                os.rename(entry, RUNS_ROOT / FINAL_STOP_FOLDER / entry.name)
+            except FileNotFoundError:
+                continue  # A worker took the entry a moment ago.
+            moved.append(entry.name)
+    return moved
+
+
+def final_stop_set_aside(identifiers, log=print):
+    """Moves the queue entries of these fits to FINAL_STOP_FOLDER (never deleted) when a fit has no result and no fresh claim.
+    Runs under the queue lock that slurm/finish_first.py and the coord broker share. Idempotent. Returns the names moved; a busy
+    queue lock (5 minutes) is logged and returns [] (the caller then does not treat the point as settled, see _final_settle)."""
+    from filelock import Timeout
+    try:
+        return _final_move_aside(identifiers)
+    except Timeout:
+        log(f"queue lock busy for 5 minutes: {len(identifiers)} fits of a stopped point not moved aside; the next pass tries again")
+        return []
+
+
+def _final_settle(log, identifiers):
+    """(moved, settled) for a stopped point's fits. Settled (done for this driver process) only when the queue lock was free and
+    no fit of the point is still claimed by a worker: a claimed fit keeps its entry until its worker finishes it, so a later pass
+    moves it if the claim goes stale (a dead job)."""
+    from filelock import Timeout
+    try:
+        moved = _final_move_aside(identifiers)
+    except Timeout:
+        log("queue lock busy for 5 minutes: fits of a stopped point not moved aside; the next pass tries again")
+        return [], False
+    return moved, not any(_final_fit_claimed(i) for i in identifiers)
+
+
+def final_stop_pass(study, key, start, points, scores, spreads, stopped, set_aside_done):
+    """Dec 18 (user): stops the 10M points of one setting that the probe rule names (see the block comment above
+    FINAL_STOP_BUDGETS). Judged after the pruning in final_study, so only points the search still holds are looked at. Each stop
+    is written to stopped_points.jsonl before anything is moved aside. Updates scores, spreads, stopped and set_aside_done in
+    place. points: exponents -> trial ids of the setting; start: the setting's start rates."""
+    limit, reference = final_stop_threshold(scores, spreads, {e for e in points if (key, e) in stopped})
+    if limit is None:
+        return  # No complete point yet: nothing to compare with.
+    for exponents, identifiers in list(points.items()):
+        if exponents in scores or (key, exponents) in stopped or not any(_final_fit_open(i) for i in identifiers):
+            continue  # Complete, already stopped, or every fit is finished or running (then let it complete).
+        probe = final_stop_probe([(*(_final_fit_run(i) or (None, None)), i) for i in identifiers])
+        if probe is None:
+            continue  # The probe is not complete yet (or a probe fit did not run): no decision.
+        stop, mean, sd = final_stop_verdict([value for _, value in probe], limit)
+        if not stop:
+            continue
+        rates = final_rates(start, exponents)
+        record = {"cell": list(key), "exponents": list(exponents), "rates": rates, "rule": FINAL_STOP_RULE,
+                  "probe_ids": [i for i, _ in probe], "probe_mean": mean, "probe_sd": sd, "limit": limit,
+                  "reference": list(reference), "reference_mean": scores[reference], "reference_sd": spreads[reference],
+                  "finished_at_stop": sum(1 for i in identifiers if (trial_dir(i) / "result.json").exists()),
+                  "time_utc": utc_now()}
+        append_jsonl(study.directory / "stopped_points.jsonl", record)  # The record first: replays read it.
+        stopped[(key, exponents)] = record
+        moved, settled = _final_settle(study.log, identifiers)
+        if settled:
+            set_aside_done.add((key, exponents))  # Else the next pass in final_study moves the entries left (a claim).
+        study.log(f"{key} point {rates} STOPPED after {FINAL_STOP_FITS} fits: probe mean {mean:.4f} (SD {sd:.4f}) is below "
+                  f"the limit {limit:.4f} (reference {list(reference)}: {scores[reference]:.4f} +- {spreads[reference]:.4f}, "
+                  f"limit = mean - {FINAL_STOP_SDS} SD); {len(moved)} queued fits set aside in {FINAL_STOP_FOLDER}")
+        scores[exponents], spreads[exponents] = mean, sd
+
+
 def final_study(dataset):
     study = Study(f"final_{dataset}", priority=100)
     for context in FINAL_CONTEXTS:  # Fails here, before anything is queued, if a split or scaler is missing.
@@ -5835,6 +6107,8 @@ def final_study(dataset):
     cells += [(FINAL_STEM, budget, context) for d, budget, context in sorted(FINAL_STEM_SETTINGS) if d == dataset]
     started = _final_started_starts(study)
     existing = _final_existing_points(study)
+    stopped = _final_stopped_points(study)  # Dec 18: points stopped after their probe (see final_stop_probe).
+    set_aside_done = set()  # Stopped points whose queue entries this driver has already moved aside (idempotent).
     grid, off_grid = _final_grid_starts(study), set()
     extra_points = {}
     if (study.directory / "extra_points.jsonl").exists():
@@ -5846,8 +6120,10 @@ def final_study(dataset):
     # Nov 30: hybrids decided before the one-part-at-a-time rule keep the rule that decided them (the search is replayed
     # from the fits on disk at every start, so a new rule would reopen them: 36 of 83 were, for ~25 minutes on Nov 30).
     before_cycle = set()
+    decided = set()  # Every setting with a decision on file (the short-point requeue below leaves them alone).
     if (study.directory / "decisions.jsonl").exists():
         for line in map(json.loads, open(study.directory / "decisions.jsonl")):
+            decided.add(tuple(line["cell"]))
             if line.get("rule") == "one_part_cycle":
                 continue  # Says nothing about the older rules (and ~40 such lines were written for older decisions on Nov 30).
             # "limited_grid": a one-round rule for CC25's causal settings (Nov 20, replaced the same morning); two old decisions carry it.
@@ -5883,8 +6159,35 @@ def final_study(dataset):
                 if not base and key in started:
                     # Hybrids pick up every point they already have, not only those on the new rule's path.
                     points[key] = {exponents: list(ids) for exponents, ids in existing.get(key, {}).items()}
+                    for exponents, ids in list(points[key].items()):
+                        if len(ids) < len(FINAL_RUNS) and key not in decided and key not in before_cycle and (key, exponents) not in stopped:
+                            # Dec 18: a driver killed while queueing a point leaves fewer than its 15 fits listed, and the point
+                            # would be scored on that short list. Its missing fits are queued again as final_queue queues them
+                            # (the same ids), and the point is listed in FINAL_RUNS order. Only for a setting with no decision on
+                            # file: a decided setting keeps the list it has.
+                            study.log(f"{key} point {final_rates(starts[key], exponents)} HAS {len(ids)} OF {len(FINAL_RUNS)} FITS LISTED: queueing the missing fits again")
+                            have = {_final_fit_run(i): i for i in ids}
+                            rates = _final_listed_rates(ids)  # The rates the listed fits were queued with (their spec.json).
+                            expected = final_rates(starts[key], exponents)
+                            assert rates is None or rates == expected, (key, exponents, rates, expected)
+                            rates = rates or expected
+                            points[key][exponents] = [have.get(run) or final_queue(study, dataset, final_spec(
+                                dataset, name, budget, context, rates, run, "network", exponents), (500, 899))
+                                                      for run in FINAL_RUNS]
             scores, spreads = {}, {}
             for exponents, identifiers in points[key].items():
+                record = stopped.get((key, exponents))
+                if record is not None:
+                    # Dec 18: a stopped point scores its probe mean and SD, even if its other fits finish later. Its queued fits
+                    # are moved aside once per driver run (idempotent).
+                    scores[exponents], spreads[exponents] = record["probe_mean"], record["probe_sd"]
+                    if (key, exponents) not in set_aside_done:
+                        moved, settled = _final_settle(study.log, identifiers)
+                        if settled:
+                            set_aside_done.add((key, exponents))
+                        if moved:
+                            study.log(f"{key} stopped point {record['rates']}: {len(moved)} queued fits moved to {FINAL_STOP_FOLDER}")
+                    continue
                 if all((trial_dir(i) / "result.json").exists() for i in identifiers):
                     # Dec 3: a 10M fit with status oom did not run: its point is not scored (see point_outcome).
                     unrun, score, spread = point_outcome(identifiers, budget)
@@ -5915,6 +6218,8 @@ def final_study(dataset):
                     del points[key][exponents]  # Left unfinished by a plateau stop; queued again if wanted.
                 if scores and len(scores) == len(points[key]):
                     top = final_plateau(scores, spreads)
+            if budget in FINAL_STOP_BUDGETS:
+                final_stop_pass(study, key, starts[key], points[key], scores, spreads, stopped, set_aside_done)
             if top is None and not points[key]:
                 # extra_points.jsonl (user, Nov 16): points added by slurm/final_review_stops.py to searches whose
                 # stop may have been noise; they join the search like any other point.
@@ -5975,6 +6280,11 @@ def final_study(dataset):
                             note += f" (one part at a time: no one-part neighbour of centre {centre} beats it by more than 1 SD)"
                         else:
                             note += f" (explored centre {centre}; finer search around the best left for later)" if deferred else ""
+                    stopped_used = sorted(list(e) for e in scores if (key, e) in stopped)
+                    if stopped_used:
+                        # Dec 18: a decision that scored a stopped point says so (its 5-fit probe mean stands for the point).
+                        finished[key].update(stopped_points=stopped_used)
+                        note += f" (stopped after {FINAL_STOP_FITS} fits: {stopped_used})"
                     study.log(f"{key} done after {len(scores)} points: rates {rates} val F1 {scores[best]:.4f}{note}")
                     append_jsonl(study.directory / "decisions.jsonl", {"cell": list(key), **json_plain(finished[key])})
                     followups = []
@@ -5988,7 +6298,12 @@ def final_study(dataset):
                     extras[key] = followups
                     continue
             for exponents in wanted:
-                if exponents not in points[key]:
+                if exponents not in points[key] and (key, exponents) in stopped:
+                    # Dec 18: a recorded stop is never queued again (its score is the record's). Its fits are named, not queued,
+                    # so that the entries they have left are set aside (the enqueue id is the trial id of the spec).
+                    points[key][exponents] = [_final_spec_id(final_spec(dataset, name, budget, context, final_rates(starts[key], exponents),
+                                                                        run, "network", exponents)) for run in FINAL_RUNS]
+                elif exponents not in points[key]:
                     points[key][exponents] = [final_queue(study, dataset, final_spec(dataset, name, budget, context,
                                                                                     final_rates(starts[key], exponents), run, "network", exponents),
                                                           (100, 399) if base else (500, 899)) for run in FINAL_RUNS]
@@ -6102,7 +6417,15 @@ def queue_status():
     entries = [p.name for p in os.scandir(queue)] if queue.exists() else []
     counts = pd.Series([name.split("_")[0] + "_" + name.split("_")[1] for name in entries]).value_counts().sort_index()
     claims = list((RUNS_ROOT / "claims").glob("*")) if (RUNS_ROOT / "claims").exists() else []
-    print(f"queued: {len(entries)}  running (claims): {sum(1 for c in claims if '.stale.' not in c.name)}")
+    # Dec 18 (review item): a claim counts as running only if it is fresh, as the pages count them. Claims renamed
+    # to <id>.stale.<hex> are dead and were counted before, so the status showed 298 running when 5 were.
+    now, fresh = time.time(), 0
+    for claim in claims:
+        try:
+            fresh += "." not in claim.name and now - claim.stat().st_mtime < STALE_CLAIM_SECONDS
+        except FileNotFoundError:  # Taken over or renamed while listing.
+            pass
+    print(f"queued: {len(entries)}  running (fresh claims): {fresh}  old claim files: {len(claims) - fresh}")
     print(counts.to_string() if len(counts) else "(queue empty)")
     registry = read_jsonl(RUNS_ROOT / "registry.jsonl")
     if registry:
