@@ -22,4 +22,6 @@ if [ -r "$PROCS_FILE" ]; then
     if [ -n "$N" ] && [ "$N" -ge 1 ] && [ "$N" -le 8 ]; then PROCS=$N; fi
 fi
 echo "worker processes: ${PROCS:-8}"
-$PY $CODE worker --kind gpu --processes "${PROCS:-8}" --threads 2 --idle-exit-minutes "${IDLE:-60}"
+# Dec 19: idle exit 60 -> 300 min. A worker that found no GPU memory free for 60 min exited for good, which left 13 of 18
+# workers on 3 jobs; a 10M context-15 fit takes about 4.2 h, so a blocked worker now outlasts it. Cost: up to 5 h idle at the very end.
+$PY $CODE worker --kind gpu --processes "${PROCS:-8}" --threads 2 --idle-exit-minutes "${IDLE:-300}"
