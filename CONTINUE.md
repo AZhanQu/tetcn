@@ -9,7 +9,11 @@ were not run on a second machine.
 
 The Claude sessions that ran the experiments may stop being reachable (Remote Control). What a new session must know:
 
-**Open task: load the Dec 18 build into the daemons.** The build (tetcn.py sha256 `cd069363…`, deployed Dec 18 1:50 AM PST;
+**Done Dec 18 8:41 PM PST:** the daemons on rice-02 were restarted onto the Dec 18 build (supervisor run by hand). The supervisor
+cron had been silent because a daemon it started (github_pages_sync) inherited its lock file descriptor; daemons now start with
+fd 9 closed. The text below is kept for the next time a build has to be loaded.
+
+**How to load a new build into the daemons.** The build (tetcn.py sha256 `cd069363…`, deployed Dec 18 1:50 AM PST;
 previous files kept as `*.before_stop5_20261218.*` in `~/tetcn`) is on disk and in this repository. Workers in GPU jobs started
 since then already use it (job processes load the code at start). **The planner daemons on rice-02 (finish_first, the three
 `final_<dataset>` drivers, final_lr_live) still run the Dec 13 build**, so the stop rule and the new 10M order below are not
