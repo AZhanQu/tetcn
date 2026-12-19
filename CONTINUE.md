@@ -1,9 +1,68 @@
 # Continuing the TETCN experiments on another machine
 
 Read this before you start anything. It tells a new machine (or a new Claude Code session) how to set up, what
-state it needs, how to start, and which decisions it must not undo. Facts are as of **2026-12-13** on FarmShare,
+state it needs, how to start, and which decisions it must not undo. Facts are as of **2026-12-18** on FarmShare (section 0b is the hand-off of Dec 18; older sections say when they are older),
 the cluster the experiments have run on so far. Steps marked *(not tested)* were worked out from the code and
 were not run on a second machine.
+
+## 0b. Hand-off, 2026-12-18 8:30 PM PST: read first
+
+The Claude sessions that ran the experiments may stop being reachable (Remote Control). What a new session must know:
+
+**Open task: load the Dec 18 build into the daemons.** The build (tetcn.py sha256 `cd069363…`, deployed Dec 18 1:50 AM PST;
+previous files kept as `*.before_stop5_20261218.*` in `~/tetcn`) is on disk and in this repository. Workers in GPU jobs started
+since then already use it (job processes load the code at start). **The planner daemons on rice-02 (finish_first, the three
+`final_<dataset>` drivers, final_lr_live) still run the Dec 13 build**, so the stop rule and the new 10M order below are not
+active. That is safe; it only wastes about 15 doomed 10M fits. To finish it, on rice-02:
+
+```
+cd ~/tetcn && bash slurm/supervisor.sh          # repeat every ~3 min until no logs/drivers/*.restart file is left
+crontab -l | grep supervisor                     # if empty, add the line below (the cron had stopped by Dec 17 6:33 PM)
+*/10 * * * * bash /home/users/azq/tetcn/slurm/supervisor.sh >> /home/users/azq/tetcn/logs/supervisor.cron.out 2>&1
+```
+
+`logs/drivers/<name>.restart` asks the supervisor to stop that daemon (SIGTERM, only if the pid in `<name>.pid` runs on rice-02
+with that daemon's command line; a driver only after its `trials.jsonl` has been quiet for 120 s) and start it again. Results:
+`logs/supervisor.log` (lines `STOPPED … on request`, `RESTARTED … on request`). Other login nodes reach rice-02 by ssh only
+with a Kerberos ticket (`kinit`); without one, `ssh rice-02` fails with "Permission denied (gssapi-…)". After the restart,
+check `logs/drivers/finish_first.out` (bands 961-981; lines for context 15 and 30 turns) and the driver logs for Tracebacks.
+
+**Dec 18 decisions (user):** "1. Start bf16 check 2. Keep 15 fits 3. Stop a rate after 5 fits 4. Don't skip [the 10M
+encoder-rate check] but move it to the end 5. Don't do a smaller context 30 search 6. Don't drop context 30".
+- **Stop rule (10M only, `FINAL_STOP_*` in `parts/p10_studies.py`):** a 10M point stops when its five seed-42 fits (one per
+  split) have finished and their mean is below min over the setting's complete points of (mean − 5 SD of its 15 fits).
+  Recorded once in `studies/final_<ds>/stopped_points.jsonl`; the point then always scores its probe mean (never best); its
+  unclaimed queued fits are moved to `$TETCN_RUNS/queue_stopped_5sd_20261218` (never deleted; running fits finish). Expected
+  saving ~5-10% of the remaining 10M network fits.
+- **Order (`slurm/finish_first.py`, pure ordering, GPUs never idle):** context 15 before 30 at 10M; fair rotation between
+  settings at both contexts; within a point the five probe fits first; **10M hybrid fits with encoder exponent ≠ 0 rank after
+  all other 10M network fits of both contexts** (so the context-15 iGDNTE/iGDNcTE settings stay open until the context-30
+  GDN-part work has run).
+- **bf16: decided against.** `train.precision = "bf16"` exists (autocast on the training forward pass only) and passed on
+  accuracy (|Δ F1| ≤ 0.0011 on six 1M fits; fp32 controls reproduced the originals exactly) but is **slower** (1M epochs
+  18-23 s vs 16-20 s; 10M epoch 120 s vs 106 s): the GPU is launch-bound. All fits stay fp32 (no `precision` field).
+  Check fits live in `studies/bf16_check` (stage `bf16_check`, class `gpuv14`); drivers and pages ignore them.
+- Verification of the build: `slurm/bench/test_bf16_check.py`, `test_stop_rule.py`, `test_finish_first_10m.py` pass;
+  `slurm/bench/replay_final.py <tetcn.py>` (read-only replay of every driver decision) gave 182/182 decided settings identical.
+  `tests/run_all.sh`: 102 passed, 2 expected failures (the `queue-status` wording changed against the Dec 13 reference).
+
+**State on Dec 18 8:25 PM PST:** CC25 60/60 settings tuned; TLS-Year22 and QUIC22 61/67 each (the open ones are the six 10M
+settings per dataset). 276 10M context-15 fits finished (TLS 137, QUIC 139); 10M context 30 queued. 3 GPU jobs running
+(4 allowed per user; 18 CPUs / 72 GB each, 6 fits per L40S, ~4.2 h per 10M context-15 fit). Remaining ~1,700 GPU-hours;
+finish ~Jan 11 with 4 GPU jobs (~Mar 20 on 1). Best 10M context-15 test F1 so far: TLS iGDNcTE 0.9898, iGDNTE 0.9869, GDN
+0.9887 (partial); QUIC iGDNcTE 0.8639, iGDNTE 0.8626, GDN 0.8632 (partial). GDN at 0.01×3¹ collapsed on QUIC (F1 0.0004) and
+is poor on TLS (0.977): the stop rule will set those points aside once the probes finish. Full report:
+`reports/2026-12-18_status.md`. Sherlock is switched off (section 7).
+
+**Operating notes (FarmShare):**
+- Daemons run on **rice-02** (pid files in `logs/drivers/`); `slurm/supervisor.sh` (cron) restarts any that is missing on
+  every login node; `logs/drivers/supervisor.off` disables it, `logs/drivers/<name>.hold` skips one daemon.
+- 10M time guard: `logs/drivers/gpu_10m_hours` = `6.5 13` (hours a GPU job must have left to start a 10M fit at contexts 15/30).
+- The keeper (`slurm/final_keeper.sh`) resubmits GPU jobs; a job on a node without a usable GPU fails in seconds ("GPU worker
+  without a visible GPU") and is simply replaced.
+- Pages: `slurm/final_lr_live.py --loop 120` rebuilds `results/final_lr_live*.html` and `results/final_overview.html`;
+  `slurm/github_pages_sync.sh` pushes them to gh-pages. Status updates only when the user asks.
+- The dated log of everything is `~/tetcn/final_experiments.md` on FarmShare.
 
 ## 0. Rules first
 
@@ -178,7 +237,7 @@ setsid nohup slurm/final_keeper.sh >> logs/final_keeper.log 2>&1 < /dev/null &
 ```
 
 Before that, adapt it to the cluster: the keeper and the `.sbatch` files carry FarmShare's partitions (`normal`,
-`gpu`), limits (512 cores and 4 GPU jobs per user) and job shapes (GPU job: 1 GPU, 16 CPUs, 120 GB; CPU job: 8
+`gpu`), limits (512 cores and 4 GPU jobs per user) and job shapes (GPU job: 1 GPU, 18 CPUs, 72 GB since Dec 17; CPU job: 8
 CPUs, 36 GB). Its settings are re-read every round from `logs/drivers/final_keeper.conf`: copy
 `slurm/final_keeper.conf.example` there and set the partitions, limits and nodes to avoid. It treats every job of the user whose name does not start with
 `tetcn-` as work to yield to. Submit jobs from the repository root: log paths are relative to it.
@@ -194,7 +253,7 @@ $PY $CODE worker --kind cpu --processes 4 --threads 2 --idle-exit-minutes 100000
 
 The defaults (`--idle-exit-minutes 30`, `--deadline-hours 46`) are for Slurm jobs: outside Slurm a worker would
 stop taking trials after 46 hours. A 10M fit is taken only with enough hours left: `logs/drivers/gpu_10m_hours`
-holds two numbers, `8 13` on FarmShare since Dec 13 (hours a GPU job must have left for a 10M fit at context 15 and 30); without
+holds two numbers, `6.5 13` on FarmShare since Dec 17 (`8 13` from Dec 13) (hours a GPU job must have left for a 10M fit at context 15 and 30); without
 the file the defaults are 30 and 36 hours. Copy the file to any machine that runs 10M fits. A worker uses the first
 visible GPU; for several GPUs start one per GPU with `CUDA_VISIBLE_DEVICES`.
 
@@ -242,6 +301,10 @@ Standing decisions (the user's; do not change them without asking):
 | Order at context 30 | TLS and QUIC before CC25 |
 | Set aside | TCNTE with skip (earmarked, not queued); the first iGDNTE design (archived) |
 | Publishing | status updates and pages only when the user asks |
+| 10M stop rule (Dec 18) | a 10M rate stops after its five seed-42 fits if far below every complete rate (section 0b); 15 fits per point otherwise |
+| 10M encoder check (Dec 18) | kept, but run last (after all other 10M network fits of both contexts) |
+| Context 30 at 10M (Dec 18) | full search, not shortened, not dropped |
+| Precision (Dec 18) | fp32 for all fits (bf16 tested: same accuracy, slower) |
 
 What runs is steered by constants in `parts/p10_studies.py` (`FINAL_PAUSED_BUDGETS`, `FINAL_10M_STAGE`,
 `FINAL_GPU_RESUMED`, `FINAL_CPU_ONLY_CONTEXTS`), with a copy of the 10M list in `slurm/finish_first.py`
@@ -344,8 +407,8 @@ recorded numbers, so they were left as they are for the user to decide. Know the
    spec first with other tags gets a different training under the same id.
 6. **The queue keeps entries of finished fits** in the classes `gpusec` and `gpusmall` (4,441 of 4,678 files on
    FarmShare); no running worker removes them, and "queue not empty" tests always see work.
-7. `tetcn.py status` counts registry lines, not trials (retried trials count twice), and counts stale claims as
-   running.
+7. `tetcn.py status` counts registry lines, not trials (retried trials count twice). (Its count of stale claims as
+   running was fixed on Dec 18: `queue-status` now counts only fresh claims.)
 8. `result.json` records `receptive_field: null` for final-study models with a TCN. Nothing reads the field.
 9. TLS-Year22 flow start times are whole hours, so the 10-minute gap before validation removes nothing and the
    time-block splits drop more than half the windows. The final study uses random-window splits only.
