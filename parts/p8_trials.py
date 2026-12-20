@@ -269,9 +269,20 @@ def _slurm_hours_left():
         return math.inf
 
 
+# Dec 20 2026: GPU memory (GB) of one 10M network fit by (hybrid, context), as nvidia-smi shows it in mid-training (GDN 3.2 and 5.4,
+# hybrids 8.4 and 10.6 GiB at contexts 15 and 30), rounded up. The formula below gave 8.9, 17.8, 6.9 and 13.9, which left
+# GPU workers idle until they exited.
+TENM_MEASURED_GB = {(False, 15): 3.5, (False, 30): 5.7, (True, 15): 8.9, (True, 30): 11.1}
+
+
 def _fit_need_gb(spec):
     """Rough training memory of a fit in GB (the estimate _fits_this_gpu checks). Dec 3: moved out of _fits_this_gpu unchanged."""
     model, context = spec.get("model") or {}, (spec.get("data") or {}).get("context") or 0
+    tags = spec.get("tags") or {}
+    if tags.get("budget") == 10_000_000 and tags.get("arm") == "network":
+        measured = TENM_MEASURED_GB.get(({"gdn": False, "igdnte+te": True, "causal_igdnte+te": True}.get(tags.get("variant")), context))
+        if measured is not None:
+            return measured
     attention = 128 * (model.get("num_heads") or 0) * context ** 2 * 4 / 2 ** 30
     repeats = model.get("repeats") or 1  # Final-experiment models repeat the whole stage chain.
     need = 2.5 * (model.get("te_layers") or 0) * repeats * attention
