@@ -3558,14 +3558,15 @@ def worker_loop(kind, threads, idle_exit_minutes=30, deadline_hours=46.0):
             if (trial_dir(item["id"]) / "result.json").exists():
                 entry.unlink(missing_ok=True)
                 continue
-            if device_name == "cuda" and not os.environ.get("TETCN_GPU_SOLO") and not _fits_this_gpu(item["id"]):
-                tenm_refused = tenm_refused or _is_tenm(item["id"])  # Dec 3 (item 3b): a 10M refusal ends 10M attempts in this pass.
-                continue  # Another worker, on a GPU with room, will take it.
             hours_left = deadline_hours + 1.5 - (time.time() - began) / 3600
             if device_name == "cpu" and _cpu_hours(item["id"]) * 1.3 > hours_left:
                 continue  # Would not finish before this job's time limit; a younger job takes it.
+            # Dec 20: time before memory, so a fit too long for this job never ends the pass for shorter fits (item 3b below).
             if device_name == "cuda" and _tenm_time_short(item["id"], hours_left):  # Dec 3 (F1): 10M fits need hours left.
                 continue
+            if device_name == "cuda" and not os.environ.get("TETCN_GPU_SOLO") and not _fits_this_gpu(item["id"]):
+                tenm_refused = tenm_refused or _is_tenm(item["id"])  # Dec 3 (item 3b): a 10M refusal ends 10M attempts in this pass.
+                continue  # Another worker, on a GPU with room, will take it.
             claim = _claim(item["id"])
             if claim is None:
                 continue
