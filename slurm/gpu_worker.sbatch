@@ -2,6 +2,7 @@
 #SBATCH --job-name=tetcn-gpu
 #SBATCH --partition=gpu
 #SBATCH --gres=gpu:1
+#SBATCH --exclude=oat-01
 #SBATCH --cpus-per-task=18
 #SBATCH --mem=72G
 #SBATCH --time=2-00:00:00
