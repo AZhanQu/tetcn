@@ -1514,6 +1514,11 @@ def build_train_cases(R):
     return cases
 
 
+# Dec 20 2026: records added with the resumable fits (how many parts a fit ran in, and on what). The checkpoint also gained
+# "diverged" then. The reference has none of them, so they are left out here; everything else must be identical.
+RESUME_KEYS = ("segments", "devices")
+
+
 def snapshot_trial(directory):
     """What a trial left on disk, in comparable form."""
     import numpy as np
@@ -1523,6 +1528,9 @@ def snapshot_trial(directory):
         name = path.name
         if name in ("result.json", "spec.json") or name.startswith("result."):
             out[name] = json.loads(path.read_text())
+            if name.startswith("result") and isinstance(out[name].get("result"), dict):
+                for key in RESUME_KEYS:
+                    out[name]["result"].pop(key, None)
         elif name == "history.csv":
             with path.open(newline="") as stream:
                 out[name] = list(csv.reader(stream))
@@ -1533,6 +1541,8 @@ def snapshot_trial(directory):
                 out[name] = {key: plain(saved[key]) for key in saved.files}
         elif name == "checkpoint.pt":
             saved = torch.load(path, map_location="cpu", weights_only=False)
+            for key in (*RESUME_KEYS, "diverged"):
+                saved.pop(key, None)
             out[name] = {key: ({k: plain(v) for k, v in value.items()} if key == "state_dict" else plain(value))
                          for key, value in saved.items()}
         elif name.endswith((".ubj", ".joblib")):

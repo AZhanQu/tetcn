@@ -248,6 +248,15 @@ CPUs, 36 GB). Its settings are re-read every round from `logs/drivers/final_keep
 FarmShare's values for the per-job files: `echo 6 > logs/drivers/gpu_procs` (worker processes per GPU),
 `echo 3 > logs/drivers/cpu_procs`, `echo 1 > logs/drivers/gpu_mps` (share the GPU through NVIDIA MPS).
 
+**10M fits on CPU nodes too (Dec 20 2026).** A 10M fit now saves its whole training state (`resume.pt`) at epoch ends, and a
+later job continues it, so a fit no longer has to finish inside one job. `slurm/cpu10m_keeper.sh` keeps up to N
+`slurm/cpu10m_worker.sbatch` jobs (4 CPUs, 16000 MB, 48 h, one fit each) submitted, with N read from `logs/drivers/cpu_10m_jobs`
+(missing or 0 = none). These jobs take 10M fits from the back of the GPU order, the seed-42 fits of each learning rate first
+(the stop rule decides on those), and never do the final evaluation: a GPU worker does it, and a GPU worker with nothing to
+run asks a CPU job to hand over its fit at the next epoch end. The keeper gives its newest jobs back when another job of the
+user waits on a per-user limit, and stops submitting after 10 failed jobs in an hour. On FarmShare one context-15 fit takes
+about 77-121 CPU-hours at 4 threads (barley fastest, wheat slowest), so the gain comes from running many at once.
+
 **Without Slurm**, start workers by hand *(the multi-process and GPU paths are not tested outside Slurm)*:
 
 ```

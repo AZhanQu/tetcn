@@ -136,6 +136,8 @@ def final_evaluation_sample(labels):
 def predict_probabilities(model, feeder):
     torch = feeder.torch
     windows = 2048 if feeder.device.type == "cuda" else 8192  # Small peaks on a shared GPU.
+    if os.environ.get("TETCN_CPU_10M"):
+        windows = 512  # Dec 20: a 16 GB CPU job; at context 30 a hybrid's validation peaked at 22 GB with 8192 and 11.8 GB with 512.
     batch_size = max(256, windows * 30 // max(feeder.source.steps, 1))
     positions = np.arange(len(feeder))
     model.eval()
@@ -395,7 +397,72 @@ def _load_finished_training(out_dir, spec):
     history = pd.read_csv(history_path).to_dict("records")
     row = next(r for r in history if int(r["epoch"]) == int(saved["best_epoch"]))
     metrics = {k[4:]: float(v) for k, v in row.items() if k.startswith("val_")}
-    return history, saved["state_dict"], int(saved["best_epoch"]), metrics
+    return history, saved["state_dict"], int(saved["best_epoch"]), metrics, saved
+
+
+# Dec 20 (user): long fits can be split over several jobs. At the end of an epoch the whole training state goes to <trial>/resume.pt
+# (at most every RESUME_MINUTES), and a fit whose job has no time for another epoch saves and stops (FitPaused; it stays queued).
+# The next job continues at the following epoch with the same random streams, so the fit is the one an unbroken job would give
+# (bit for bit on the same kind of machine with the same number of threads).
+RESUME_MINUTES = float(os.environ.get("TETCN_RESUME_MINUTES", 20))
+PAUSE_MARGIN_HOURS = 0.25
+
+
+class FitPaused(Exception):
+    """The job is about to end; the training state is saved and the fit continues in another job."""
+
+
+def _rng_state(sampler, device):
+    import torch
+    return {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+            "sampler": sampler.generator.get_state() if sampler.exact else sampler.rng.bit_generator.state}
+
+
+def _set_rng_state(state, sampler, device):
+    import torch
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"])
+    if device.type == "cuda" and state["cuda"] is not None:  # None: the state was saved by a CPU part.
+        torch.cuda.set_rng_state(state["cuda"], device)
+    if sampler.exact:
+        sampler.generator.set_state(state["sampler"])
+    else:
+        sampler.rng.bit_generator.state = state["sampler"]
+
+
+def _save_resume(out_dir, spec, device, model, optimizer, scheduler, sampler, progress):
+    """Write resume.pt beside the old one, then move it over in one step: a job killed while saving leaves the old file."""
+    import torch
+    partial = out_dir / f"resume.{os.getpid()}.tmp"
+    try:
+        torch.save({"spec": spec, "device": device.type, "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                    "scheduler": scheduler.state_dict() if scheduler is not None else None,
+                    "rng": _rng_state(sampler, device), "progress": progress}, partial)
+        os.replace(partial, out_dir / "resume.pt")
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def _load_resume(out_dir, spec, device, log):
+    """The saved state of this spec's unfinished training, or None (start from the beginning). A part saved on a CPU also
+    continues on a GPU (Dec 20); the other way round it does not."""
+    import torch
+    for leftover in (*out_dir.glob("resume.*.tmp"), *out_dir.glob("checkpoint.*.tmp")):  # A job killed while saving skipped the clean-up.
+        leftover.unlink(missing_ok=True)
+    path = out_dir / "resume.pt"
+    if not path.exists():
+        return None
+    try:
+        saved = torch.load(path, map_location="cpu", weights_only=False)
+    except Exception as error:  # An unreadable file costs the saved epochs, never the fit.
+        log(f"resume.pt not readable ({type(error).__name__}); starting from epoch 1")
+        return None
+    if saved["device"] not in (device.type, "cpu") or any(saved["spec"].get(key) != spec.get(key) for key in ("data", "model", "train", "seed")):
+        log("resume.pt is of a GPU part (this is a CPU) or of another spec; starting from epoch 1")
+        return None
+    return saved
 
 
 def precision_guard(precision, device_type):
@@ -499,10 +566,32 @@ def fit_and_evaluate(spec, out_dir, device, log):
     # A trial whose training finished but whose evaluation was interrupted resumes from its checkpoint.
     resumed = _load_finished_training(out_dir, spec)
     if resumed is not None:
-        history, best_state, best_epoch, best_metrics = resumed
+        history, best_state, best_epoch, best_metrics, trained = resumed
+        diverged = trained.get("diverged", False)
         best_score = -best_metrics["loss"] if monitor_loss else best_metrics["capture_balanced_macro_f1"]
         log(f"training already complete (best epoch {best_epoch}); evaluating the saved checkpoint")
-    for epoch in range(1, (0 if resumed is not None else epochs) + 1):
+    first_epoch, earlier_seconds, segments, devices = 1, 0.0, 1, [device.type]
+    if resumed is not None and "devices" in trained:  # Dec 20: earlier parts did the training; this one evaluates it.
+        segments, devices = trained["segments"] + 1, trained["devices"] + [device.type]
+    saved = _load_resume(out_dir, spec, device, log) if resumed is None else None
+    if saved is not None:
+        model.load_state_dict(saved["model"])
+        optimizer.load_state_dict(saved["optimizer"])
+        if scheduler is not None:
+            scheduler.load_state_dict(saved["scheduler"])
+        _set_rng_state(saved["rng"], sampler, device)
+        if saved["device"] == "cpu" and device.type == "cuda":  # No CUDA stream was saved: a new one, fixed by seed and epoch.
+            torch.cuda.manual_seed(int(spec["seed"]) * 1009 + saved["progress"]["epoch"] + 1)
+        progress = saved["progress"]
+        history, best_score, best_epoch, best_state, best_metrics, wait = (
+            progress[k] for k in ("history", "best_score", "best_epoch", "best_state", "best_metrics", "wait"))
+        first_epoch, earlier_seconds, segments = progress["epoch"] + 1, progress["seconds"], progress["segments"] + 1
+        devices = progress["devices"] + [device.type]
+        log(f"resuming at epoch {first_epoch} (part {segments}; best epoch so far {best_epoch})")
+        del saved
+    job_hours, job_clock = _slurm_hours_left(), time.perf_counter()
+    last_save, longest_epoch = time.perf_counter(), 0.0
+    for epoch in range(first_epoch, (0 if resumed is not None else epochs) + 1):
         epoch_started = time.perf_counter()
         model.train()
         drawn = sampler.draw(epoch_samples)
@@ -561,7 +650,26 @@ def fit_and_evaluate(spec, out_dir, device, log):
             if stop_after is not None and wait >= stop_after:
                 log(f"epoch {epoch}: no improvement for {wait} epochs (stop after {stop_after}, CC25 1M rule); stopping")
                 break
-    fit_seconds = time.perf_counter() - started
+        if epoch < epochs:  # Dec 20: keep the state for another job.
+            now = time.perf_counter()
+            longest_epoch = max(longest_epoch, now - epoch_started)
+            pausing = job_hours - (now - job_clock) / 3600 < PAUSE_MARGIN_HOURS + 1.3 * longest_epoch / 3600
+            # A GPU worker with nothing else to run writes "yield" into the claim of a CPU-held fit (worker_loop).
+            pausing = pausing or (device.type == "cpu" and _peek(RUNS_ROOT / "claims" / out_dir.name) == "yield")
+            kept = True
+            if pausing or now - last_save >= RESUME_MINUTES * 60:
+                try:
+                    _save_resume(out_dir, spec, device, model, optimizer, scheduler, sampler,
+                                 {"epoch": epoch, "history": history, "best_score": best_score, "best_epoch": best_epoch, "best_state": best_state,
+                                  "best_metrics": best_metrics, "wait": wait, "segments": segments, "devices": devices,
+                                  "seconds": earlier_seconds + now - started})
+                    last_save = time.perf_counter()
+                except (OSError, RuntimeError) as error:  # A full disk or a failed write costs this save, not the fit: the older file stands.
+                    kept = (out_dir / "resume.pt").exists()
+                    log(f"resume.pt not saved after epoch {epoch} ({type(error).__name__}: {error}); " + ("the older one stands" if kept else "none exists, training on"))
+            if pausing and kept:
+                raise FitPaused(f"saved after epoch {epoch} of {epochs}")
+    fit_seconds = earlier_seconds + time.perf_counter() - started
     if resumed is not None:
         fit_seconds = float(sum(row["epoch_seconds"] for row in history))
     pd.DataFrame(history).to_csv(out_dir / "history.csv", index=False)
@@ -575,14 +683,22 @@ def fit_and_evaluate(spec, out_dir, device, log):
         "anchored": bool(data.get("anchored", False)),
         "evaluations": {},
     }
+    if segments > 1:  # Dec 20: the fit ran in several jobs.
+        result["segments"], result["devices"] = segments, devices
     if precision is not None:  # Dec 18: recorded only for specs that name a precision (the bf16 check and its controls).
         result["precision"] = precision
         result["peak_gpu_gb"] = torch.cuda.max_memory_allocated() / 2 ** 30 if device.type == "cuda" else None
     if best_state is None:
         result["status_detail"] = "no valid epoch"
         return result
+    partial = out_dir / f"checkpoint.{os.getpid()}.tmp"  # Dec 20: moved over in one step, so a job killed while saving leaves no half file for a GPU to read.
     torch.save({"state_dict": best_state, "model_config": asdict(config), "scaler": scaler, "spec": spec,
-                "class_names": split.class_names, "best_epoch": best_epoch}, out_dir / "checkpoint.pt")
+                "class_names": split.class_names, "best_epoch": best_epoch, "segments": segments, "devices": devices, "diverged": diverged}, partial)
+    os.replace(partial, out_dir / "checkpoint.pt")
+    if device.type == "cpu" and os.environ.get("TETCN_CPU_10M"):
+        # Dec 20: a 10M fit's evaluation (up to 1M windows per split) would take hours and over 16 GB on a CPU job; a GPU worker
+        # takes the fit (class gpuv16, checkpoint.pt) first and evaluates it from this checkpoint in minutes.
+        raise FitPaused("training complete; evaluation left to a GPU worker")
     model.load_state_dict(best_state)
     del train_feed, stop_feed
     probabilities_out = {}

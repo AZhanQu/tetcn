@@ -85,7 +85,7 @@ while true; do
             sbatch -p $CPU_PARTITION ${BAD_NODES:+--exclude=$BAD_NODES} $CPU_JOB_ARGS --export=ALL,PROCS=3 slurm/cpu_worker.sbatch > /dev/null && log "submitted cpu worker ($((i + 1)) of $want; other jobs hold $other_cores cores, $other_gpus GPU jobs)"
         done
     fi
-    for job in $(sacct -u $USER -n -X -S now-15minutes -s F,OOM,NF -o JobID,JobName%20 | awk '$2 ~ /tetcn-(cpu|gpu)/ {print $1}'); do
+    for job in $(sacct -u $USER -n -X -S now-15minutes -E now -s F,OOM,NF -o JobID,JobName%20 | awk '$2 ~ /tetcn-(cpu|gpu)/ {print $1}'); do
         [ -f logs/drivers/seen_$job ] || { log "ALERT worker job $job ended $(sacct -j $job -n -X -o State | tr -d ' ')"; touch logs/drivers/seen_$job; }
     done
     snapshot
